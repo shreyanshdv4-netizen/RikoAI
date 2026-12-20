@@ -1,0 +1,62 @@
+name: Build & Publish Riko AI APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Signed Android APK & Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x ./gradlew
+
+      - name: Run unit tests & build signed APKs
+        run: ./gradlew testDebugUnitTest assembleRelease assembleDebug --no-daemon
+
+      - name: Stage RikoAI.apk
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk RikoAI.apk
+          cp app/build/outputs/apk/debug/app-debug.apk RikoAI-debug.apk
+          ls -lh RikoAI.apk RikoAI-debug.apk
+
+      - name: Upload APK to GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RikoAI-APK
+          path: |
+            RikoAI.apk
+            RikoAI-debug.apk
+
+      - name: Publish direct-download APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v1.0.0"
+          NOTES="Official **Riko AI** Android APK built automatically via GitHub Actions.\n\n- Direct phone download: \`RikoAI.apk\`\n- Includes official \`app/src/main/res/drawable/riko_logo.jpg\` across Launcher, Welcome Screen, Dashboard, Floating Assistant Ball, and outer-ring Listening / Thinking / Speaking animations."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" RikoAI.apk RikoAI-debug.apk --clobber
+            gh release edit "$TAG" --latest --title "Riko AI v1.0.0 (Android APK)" --notes "$NOTES"
+          else
+            gh release create "$TAG" RikoAI.apk RikoAI-debug.apk \
+              --latest \
+              --title "Riko AI v1.0.0 (Android APK)" \
+              --notes "$NOTES"
+          fi
