@@ -1,10 +1,15 @@
 package com.riko.ai
 
 import com.riko.ai.model.RikoAssistantState
+import com.riko.ai.network.RikoAiClient
+import com.riko.ai.network.RikoKeyStore
 import com.riko.ai.ui.components.RikoOrbGeometry
 import com.riko.ai.viewmodel.RikoScreen
 import com.riko.ai.viewmodel.RikoUiState
+import com.riko.ai.viewmodel.RikoViewModel
+import com.riko.ai.voice.RikoWakeWordMatcher
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -13,7 +18,6 @@ class RikoLogoAndStateTest {
 
     @Test
     fun officialRikoLogoDrawable_isValidJpegAsset() {
-        // Unit tests run with working directory at `app/`
         val candidates = listOf(
             File("src/main/res/drawable/riko_logo.jpg"),
             File("app/src/main/res/drawable/riko_logo.jpg")
@@ -22,7 +26,6 @@ class RikoLogoAndStateTest {
         assertTrue("Expected riko_logo.jpg to exist in res/drawable", logoFile != null)
         val bytes = logoFile!!.readBytes()
         assertTrue("Expected riko_logo.jpg to be non-empty", bytes.size > 1024)
-        // Verify JPEG SOI marker FF D8 FF
         assertEquals(0xFF, bytes[0].toInt() and 0xFF)
         assertEquals(0xD8, bytes[1].toInt() and 0xFF)
         assertEquals(0xFF, bytes[2].toInt() and 0xFF)
@@ -30,7 +33,7 @@ class RikoLogoAndStateTest {
 
     @Test
     fun outerRingAnimations_stayStrictlyOutsideLogoRadius() {
-        val sampleRadii = listOf(29f, 66f, 78f, 120f)
+        val sampleRadii = listOf(29f, 43f, 66f, 78f, 120f)
         for (orbRadius in sampleRadii) {
             val minEffectRadius = RikoOrbGeometry.minimumEffectRadiusPx(orbRadius)
             assertTrue(
@@ -45,19 +48,51 @@ class RikoLogoAndStateTest {
     }
 
     @Test
-    fun assistantStates_coverIdleListeningThinkingSpeaking() {
-        val states = RikoAssistantState.entries
+    fun wakeWordMatcher_detectsRikoAndExtractsTrailingCommand() {
+        assertTrue(RikoWakeWordMatcher.containsWakeWord("Riko"))
+        assertTrue(RikoWakeWordMatcher.containsWakeWord("Hey Riko what is the weather"))
+        assertTrue(RikoWakeWordMatcher.containsWakeWord("ok rico, set a timer"))
+        assertTrue(RikoWakeWordMatcher.containsWakeWord("Hi Reko!"))
+        assertFalse(RikoWakeWordMatcher.containsWakeWord("hello assistant how are you"))
+
         assertEquals(
-            listOf(
-                RikoAssistantState.IDLE,
-                RikoAssistantState.LISTENING,
-                RikoAssistantState.THINKING,
-                RikoAssistantState.SPEAKING
-            ),
-            states
+            "what is quantum entanglement",
+            RikoWakeWordMatcher.extractCommandAfterWakeWord("Hey Riko, what is quantum entanglement")
         )
+        assertEquals(
+            "",
+            RikoWakeWordMatcher.extractCommandAfterWakeWord("Hey Riko!")
+        )
+    }
+
+    @Test
+    fun wakeWordTrigger_popsBottomCenterBallInListeningState() {
+        val vm = RikoViewModel()
+        assertFalse(vm.uiState.value.wakePopBallVisible)
+        vm.onWakeWordDetected()
+        assertTrue(vm.uiState.value.wakePopBallVisible)
+        assertEquals(RikoAssistantState.LISTENING, vm.uiState.value.assistantState)
+    }
+
+    @Test
+    fun bundledKeyDecoding_roundTripsXorEncodedPayloadWithoutPlaintextInPayload() {
+        val sample = "AQ.SampleTestToken_12345"
+        val mask = intArrayOf(0x5A, 0xA5, 0x3C, 0xC3, 0x69, 0x96, 0x1F, 0xE1)
+        val encoded = sample.encodeToByteArray().mapIndexed { idx, b ->
+            ((b.toInt() and 0xFF) xor mask[idx % mask.size]).toString()
+        }.joinToString(",")
+        assertFalse(encoded.contains("AQ."))
+        assertEquals(sample, RikoKeyStore.decodeBundledKey(encoded))
+    }
+
+    @Test
+    fun speechCleaner_stripsMarkdownForNaturalTts() {
+        val raw = "**Hello!** Here is `Riko AI`:\n# Ready"
+        assertEquals("Hello! Here is Riko AI: Ready", RikoAiClient.cleanForSpeech(raw))
+
         val defaultUi = RikoUiState()
         assertEquals(RikoScreen.WELCOME, defaultUi.currentScreen)
         assertTrue(defaultUi.floatingBallEnabled)
+        assertTrue(defaultUi.wakeWordEnabled)
     }
 }

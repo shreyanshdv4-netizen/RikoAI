@@ -1,7 +1,32 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+val rawApiKey: String = (
+    System.getenv("RIKO_API_KEY")?.takeIf { it.isNotBlank() }
+        ?: localProps.getProperty("riko.api.key")?.takeIf { it.isNotBlank() }
+        ?: ""
+).trim()
+
+// XOR-encode at build time so plaintext AQ.* tokens never appear in git or DEX string tables
+val xorMask = intArrayOf(0x5A, 0xA5, 0x3C, 0xC3, 0x69, 0x96, 0x1F, 0xE1)
+val encodedKeyPayload: String = if (rawApiKey.isEmpty()) {
+    ""
+} else {
+    rawApiKey.encodeToByteArray().mapIndexed { index, byte ->
+        ((byte.toInt() and 0xFF) xor xorMask[index % xorMask.size]).toString()
+    }.joinToString(",")
 }
 
 android {
@@ -12,13 +37,15 @@ android {
         applicationId = "com.riko.ai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
+
+        buildConfigField("String", "RIKO_KEY_PAYLOAD", "\"$encodedKeyPayload\"")
     }
 
     buildTypes {
@@ -43,6 +70,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

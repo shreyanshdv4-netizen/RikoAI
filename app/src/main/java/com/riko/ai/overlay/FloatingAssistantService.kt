@@ -1,5 +1,6 @@
 package com.riko.ai.overlay
 
+import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.app.Service
 import android.content.Context
@@ -21,7 +22,9 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import android.view.animation.OvershootInterpolator
 import com.riko.ai.MainActivity
 import com.riko.ai.R
 import com.riko.ai.model.RikoAssistantState
@@ -34,12 +37,14 @@ import kotlin.math.sin
 /**
  * Optional system-wide Android overlay service (`SYSTEM_ALERT_WINDOW`) that renders the
  * exact `R.drawable.riko_logo` JPEG bitmap inside a circular shader with outer-ring
- * Listening, Thinking, and Speaking animations around it.
+ * Listening, Thinking, and Speaking animations around it — and pops to bottom-center
+ * when triggered by the "Riko" wake word.
  */
 class FloatingAssistantService : Service() {
 
     private var windowManager: WindowManager? = null
     private var overlayView: OverlayRikoOrbView? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -53,27 +58,47 @@ class FloatingAssistantService : Service() {
         val requestedState = stateName?.let {
             runCatching { RikoAssistantState.valueOf(it) }.getOrNull()
         } ?: RikoAssistantState.IDLE
+        val popBottomCenter = intent?.getBooleanExtra(EXTRA_POP_BOTTOM_CENTER, false) == true
 
         if (overlayView == null) {
-            setupOverlayWindow(requestedState)
+            setupOverlayWindow(requestedState, popBottomCenter)
         } else {
             overlayView?.assistantState = requestedState
+            if (popBottomCenter) {
+                animateToBottomCenter()
+            }
         }
         return START_STICKY
     }
 
-    private fun setupOverlayWindow(initialState: RikoAssistantState) {
+    private fun setupOverlayWindow(
+        initialState: RikoAssistantState,
+        popBottomCenter: Boolean
+    ) {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         windowManager = wm
 
         val density = resources.displayMetrics.density
-        val sizePx = (92f * density).toInt()
+        val sizePx = (104f * density).toInt()
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
             WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val targetX = if (popBottomCenter) {
+            ((screenW - sizePx) / 2).coerceAtLeast(0)
+        } else {
+            (screenW - sizePx - (16 * density).toInt()).coerceAtLeast(0)
+        }
+        val targetY = if (popBottomCenter) {
+            (screenH - sizePx - (72 * density).toInt()).coerceAtLeast(0)
+        } else {
+            (screenH * 0.45f).toInt()
         }
 
         val params = WindowManager.LayoutParams(
@@ -85,10 +110,10 @@ class FloatingAssistantService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (resources.displayMetrics.widthPixels - sizePx - (16 * density).toInt())
-                .coerceAtLeast(0)
-            y = (resources.displayMetrics.heightPixels * 0.45f).toInt()
+            x = targetX
+            y = targetY
         }
+        overlayParams = params
 
         val view = OverlayRikoOrbView(this).apply {
             assistantState = initialState
@@ -122,7 +147,11 @@ class FloatingAssistantService : Service() {
                     }
                     MotionEvent.ACTION_UP -> {
                         if (!moved) {
-                            view.cycleStateOrOpenApp()
+                            val launchIntent = Intent(this@FloatingAssistantService, MainActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                putExtra(MainActivity.EXTRA_TRIGGER_VOICE_ON_OPEN, true)
+                            }
+                            startActivity(launchIntent)
                         }
                         return true
                     }
@@ -133,6 +162,41 @@ class FloatingAssistantService : Service() {
 
         wm.addView(view, params)
         overlayView = view
+        if (popBottomCenter) {
+            view.scaleX = 0.35f
+            view.scaleY = 0.35f
+            view.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(360L)
+                .setInterpolator(OvershootInterpolator(1.4f))
+                .start()
+        }
+    }
+
+    private fun animateToBottomCenter() {
+        val wm = windowManager ?: return
+        val view = overlayView ?: return
+        val params = overlayParams ?: return
+
+        val density = resources.displayMetrics.density
+        val sizePx = params.width
+        val targetX = ((resources.displayMetrics.widthPixels - sizePx) / 2).coerceAtLeast(0)
+        val targetY = (resources.displayMetrics.heightPixels - sizePx - (72 * density).toInt())
+            .coerceAtLeast(0)
+
+        val pvhX = PropertyValuesHolder.ofInt("x", params.x, targetX)
+        val pvhY = PropertyValuesHolder.ofInt("y", params.y, targetY)
+        ValueAnimator.ofPropertyValuesHolder(pvhX, pvhY).apply {
+            duration = 340L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                params.x = anim.getAnimatedValue("x") as Int
+                params.y = anim.getAnimatedValue("y") as Int
+                runCatching { wm.updateViewLayout(view, params) }
+            }
+            start()
+        }
     }
 
     override fun onDestroy() {
@@ -140,11 +204,13 @@ class FloatingAssistantService : Service() {
             runCatching { windowManager?.removeView(view) }
         }
         overlayView = null
+        overlayParams = null
         super.onDestroy()
     }
 
     companion object {
         const val EXTRA_ASSISTANT_STATE = "extra_assistant_state"
+        const val EXTRA_POP_BOTTOM_CENTER = "extra_pop_bottom_center"
     }
 }
 
@@ -195,21 +261,6 @@ private class OverlayRikoOrbView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         animator.cancel()
         super.onDetachedFromWindow()
-    }
-
-    fun cycleStateOrOpenApp() {
-        assistantState = when (assistantState) {
-            RikoAssistantState.IDLE -> RikoAssistantState.LISTENING
-            RikoAssistantState.LISTENING -> RikoAssistantState.THINKING
-            RikoAssistantState.THINKING -> RikoAssistantState.SPEAKING
-            RikoAssistantState.SPEAKING -> {
-                val launchIntent = Intent(context, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                }
-                context.startActivity(launchIntent)
-                RikoAssistantState.IDLE
-            }
-        }
     }
 
     override fun onDraw(canvas: Canvas) {

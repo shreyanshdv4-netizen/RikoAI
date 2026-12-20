@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -19,14 +18,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -40,6 +46,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -51,7 +58,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.riko.ai.R
@@ -71,24 +80,58 @@ import com.riko.ai.ui.theme.RikoViolet
 import com.riko.ai.viewmodel.RikoUiState
 
 private val QUICK_PROMPTS = listOf(
-    "Summarize my day",
-    "Activate focus mode",
-    "Draft quick reply",
-    "System status check"
+    "Who are you and what can you help me with?",
+    "Give me 3 quick productivity tips for today",
+    "Explain black holes in 2 simple sentences",
+    "Tell me a short clever joke"
 )
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
     uiState: RikoUiState,
+    maskedApiKeyLabel: String,
+    hasCustomKeyOverride: Boolean,
+    onSaveCustomApiKey: (String) -> Unit,
+    onOpenApiKeyDialog: (Boolean) -> Unit,
+    onResetConversation: () -> Unit,
     onSelectState: (RikoAssistantState) -> Unit,
     onOrbTapped: () -> Unit,
     onSendPrompt: (String) -> Unit,
+    onToggleWakeWord: (Boolean) -> Unit,
+    onTestWakeWordPopUp: () -> Unit,
+    onRequestMicPermission: () -> Unit,
     onToggleFloatingBall: (Boolean) -> Unit,
     onLaunchSystemOverlay: () -> Unit,
     onOpenWelcome: () -> Unit
 ) {
     var inputText by rememberSaveable { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(uiState.messages.size) {
+        if (uiState.messages.isNotEmpty()) {
+            val lastIdx = listState.layoutInfo.totalItemsCount - 1
+            if (lastIdx >= 0) {
+                runCatching { listState.animateScrollToItem(lastIdx) }
+            }
+        }
+    }
+
+    if (uiState.showApiKeyDialog) {
+        ApiKeySettingsDialog(
+            maskedKey = maskedApiKeyLabel,
+            hasCustomOverride = hasCustomKeyOverride,
+            onSave = { newKey ->
+                onSaveCustomApiKey(newKey)
+                onOpenApiKeyDialog(false)
+            },
+            onResetToBundled = {
+                onSaveCustomApiKey("")
+                onOpenApiKeyDialog(false)
+            },
+            onDismiss = { onOpenApiKeyDialog(false) }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -99,7 +142,7 @@ fun DashboardScreen(
                 )
             )
     ) {
-        // Dashboard Top Header with official Riko AI logo
+        // Dashboard Top Header with official Riko AI logo + API key & reset controls
         Surface(
             color = RikoCardGlass.copy(alpha = 0.92f),
             border = BorderStroke(1.dp, RikoCardBorder)
@@ -107,7 +150,7 @@ fun DashboardScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Image(
@@ -118,23 +161,43 @@ fun DashboardScreen(
                         .size(38.dp)
                         .clip(CircleShape)
                 )
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Riko AI Dashboard",
+                        text = "Riko AI Live Assistant",
                         color = RikoTextPrimary,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp
+                        fontSize = 16.sp
                     )
                     Text(
-                        text = uiState.assistantState.label,
+                        text = if (uiState.wakeWordEnabled && uiState.micPermissionGranted) {
+                            "${uiState.assistantState.label} • Wake word \"Riko\" ON"
+                        } else {
+                            uiState.assistantState.label
+                        },
                         color = RikoCyan,
-                        fontSize = 12.sp
+                        fontSize = 11.sp
+                    )
+                }
+                IconButton(onClick = { onOpenApiKeyDialog(true) }) {
+                    Icon(
+                        imageVector = Icons.Default.Key,
+                        contentDescription = "Gemini API Key Settings",
+                        tint = RikoCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(onClick = onResetConversation) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "New Chat",
+                        tint = RikoTextSecondary,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
                 TextButton(onClick = onOpenWelcome) {
                     Text(
-                        text = "Welcome",
+                        text = "Intro",
                         color = RikoTextSecondary,
                         fontSize = 12.sp
                     )
@@ -143,13 +206,14 @@ fun DashboardScreen(
         }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Central Riko AI Orb Stage (Listening, Thinking, Speaking around riko_logo.jpg)
+            // Central Riko AI Live Voice Stage (Listening, Thinking, Speaking around riko_logo.jpg)
             item {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -165,7 +229,7 @@ fun DashboardScreen(
                     ) {
                         RikoAnimatedOrb(
                             state = uiState.assistantState,
-                            orbSize = 132.dp,
+                            orbSize = 128.dp,
                             amplitude = uiState.audioAmplitude,
                             onClick = onOrbTapped
                         )
@@ -178,14 +242,28 @@ fun DashboardScreen(
                         )
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
-                            text = uiState.assistantState.subtitle,
-                            color = RikoTextSecondary,
+                            text = if (uiState.livePartialTranscript.isNotBlank()) {
+                                "“${uiState.livePartialTranscript}”"
+                            } else {
+                                uiState.assistantState.subtitle
+                            },
+                            color = if (uiState.livePartialTranscript.isNotBlank()) {
+                                RikoCyan
+                            } else {
+                                RikoTextSecondary
+                            },
+                            fontStyle = if (uiState.livePartialTranscript.isNotBlank()) {
+                                FontStyle.Italic
+                            } else {
+                                FontStyle.Normal
+                            },
+                            textAlign = TextAlign.Center,
                             fontSize = 13.sp
                         )
 
-                        Spacer(modifier = Modifier.height(14.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
 
-                        // Direct state switcher for testing Listening, Thinking, Speaking animations
+                        // Direct state preview pills for testing Listening, Thinking, Speaking rings
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(
                                 8.dp,
@@ -224,6 +302,101 @@ fun DashboardScreen(
                 }
             }
 
+            // "Say 'Riko'" Wake-Word -> Bottom-Center Pop-Up Ball Card
+            item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = RikoCardGlass.copy(alpha = 0.90f),
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, RikoCyan.copy(alpha = 0.45f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.RecordVoiceOver,
+                                contentDescription = null,
+                                tint = RikoCyan,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Say “Riko” Wake-Word Pop-Up",
+                                    color = RikoTextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp
+                                )
+                                Text(
+                                    text = if (uiState.micPermissionGranted) {
+                                        "Pops up Riko ball at bottom-center when you say “Riko”"
+                                    } else {
+                                        "Enable microphone so Riko can hear “Riko” hands-free"
+                                    },
+                                    color = RikoTextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Switch(
+                                checked = uiState.wakeWordEnabled,
+                                onCheckedChange = onToggleWakeWord,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = RikoObsidian,
+                                    checkedTrackColor = RikoCyan
+                                )
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (!uiState.micPermissionGranted) {
+                                Button(
+                                    onClick = onRequestMicPermission,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = RikoCyan,
+                                        contentColor = RikoObsidian
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Mic,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Enable Mic",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = onTestWakeWordPopUp,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, RikoCyan.copy(alpha = 0.65f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = "Pop Bottom-Center Ball",
+                                    color = RikoCyan,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Floating Assistant Ball Control Card
             item {
                 Surface(
@@ -248,13 +421,13 @@ fun DashboardScreen(
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Floating Assistant Ball",
+                                    text = "Draggable Floating Assistant Ball",
                                     color = RikoTextPrimary,
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 14.sp
                                 )
                                 Text(
-                                    text = "Draggable Riko AI orb with outer-ring live states",
+                                    text = "Edge-docked draggable orb + system overlay",
                                     color = RikoTextSecondary,
                                     fontSize = 12.sp
                                 )
@@ -323,6 +496,11 @@ fun DashboardScreen(
             items(uiState.messages, key = { it.id }) { msg ->
                 MessageBubble(message = msg)
             }
+
+            // Extra bottom spacer so messages stay readable above the pop-up ball
+            item {
+                Spacer(modifier = Modifier.height(if (uiState.wakePopBallVisible) 180.dp else 20.dp))
+            }
         }
 
         // Bottom Voice & Text Composer
@@ -339,7 +517,7 @@ fun DashboardScreen(
                 IconButton(onClick = onOrbTapped) {
                     Icon(
                         imageVector = Icons.Default.Mic,
-                        contentDescription = "Voice Input",
+                        contentDescription = "Speak to Riko",
                         tint = if (uiState.assistantState == RikoAssistantState.LISTENING) {
                             RikoMagenta
                         } else {
@@ -353,7 +531,7 @@ fun DashboardScreen(
                     onValueChange = { inputText = it },
                     placeholder = {
                         Text(
-                            text = "Ask Riko AI anything…",
+                            text = "Say “Riko” or type anything…",
                             color = RikoTextSecondary,
                             fontSize = 14.sp
                         )
@@ -389,6 +567,85 @@ fun DashboardScreen(
             }
         }
     }
+}
+
+@Composable
+private fun ApiKeySettingsDialog(
+    maskedKey: String,
+    hasCustomOverride: Boolean,
+    onSave: (String) -> Unit,
+    onResetToBundled: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var draftKey by rememberSaveable { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = RikoCardGlass,
+        titleContentColor = RikoTextPrimary,
+        textContentColor = RikoTextSecondary,
+        title = {
+            Text(
+                text = "Riko AI — Gemini API Key",
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp
+            )
+        },
+        text = {
+            Column {
+                Text(
+                    text = "Active Key: $maskedKey" +
+                        if (hasCustomOverride) " (Custom)" else " (Pre-loaded)",
+                    color = RikoCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Your Riko AI APK comes pre-configured with your Gemini key. You can optionally paste a new AQ. or AIza key below anytime:",
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = draftKey,
+                    onValueChange = { draftKey = it },
+                    placeholder = {
+                        Text("Paste new API key…", fontSize = 13.sp, color = RikoTextSecondary)
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = RikoCyan,
+                        unfocusedBorderColor = RikoCardBorder,
+                        focusedTextColor = RikoTextPrimary,
+                        unfocusedTextColor = RikoTextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    if (draftKey.isNotBlank()) onSave(draftKey) else onDismiss()
+                }
+            ) {
+                Text("Save", color = RikoCyan, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            Row {
+                if (hasCustomOverride) {
+                    TextButton(onClick = onResetToBundled) {
+                        Text("Use Bundled", color = RikoMagenta)
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Close", color = RikoTextSecondary)
+                }
+            }
+        }
+    )
 }
 
 @Composable

@@ -29,6 +29,8 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Run unit tests & build signed APKs
+        env:
+          RIKO_API_KEY: ${{ secrets.RIKO_API_KEY }}
         run: ./gradlew testDebugUnitTest assembleRelease assembleDebug --no-daemon
 
       - name: Stage RikoAI.apk
@@ -49,14 +51,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v1.0.0"
-          NOTES="Official **Riko AI** Android APK built automatically via GitHub Actions.\n\n- Direct phone download: \`RikoAI.apk\`\n- Includes official \`app/src/main/res/drawable/riko_logo.jpg\` across Launcher, Welcome Screen, Dashboard, Floating Assistant Ball, and outer-ring Listening / Thinking / Speaking animations."
+          TAG="v1.1.0"
+          NOTES="Official **Riko AI v1.1.0** Android Voice Assistant APK built automatically via GitHub Actions.\n\n- **Live Gemini 4 Voice Assistant:** Real-time speech recognition, conversational memory, and spoken TTS replies.\n- **\"Riko\" Wake Word Pop-Up Ball:** Say **\"Riko\"** hands-free and the holographic Riko orb pops up at the **bottom-center** of your screen ready to listen and respond.\n- **Direct Phone Download:** \`RikoAI.apk\`"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" RikoAI.apk RikoAI-debug.apk --clobber
-            gh release edit "$TAG" --latest --title "Riko AI v1.0.0 (Android APK)" --notes "$NOTES"
+            gh release edit "$TAG" --latest --title "Riko AI v1.1.0 (Live Voice Assistant + Wake Word)" --notes "$NOTES"
           else
             gh release create "$TAG" RikoAI.apk RikoAI-debug.apk \
               --latest \
-              --title "Riko AI v1.0.0 (Android APK)" \
+              --title "Riko AI v1.1.0 (Live Voice Assistant + Wake Word)" \
               --notes "$NOTES"
           fi

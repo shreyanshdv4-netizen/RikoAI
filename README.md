@@ -1,27 +1,29 @@
-# Riko AI (Android)
+# Riko AI (Android) — v1.1.0
 
-Android assistant application powered by Jetpack Compose (Material 3) using the official holographic glass orb logo asset at `app/src/main/res/drawable/riko_logo.jpg`.
+Live conversational Android voice assistant powered by **Gemini 4 Hydrogen** and Jetpack Compose (Material 3), featuring the official holographic glass orb logo asset at `app/src/main/res/drawable/riko_logo.jpg`.
 
-## Official Logo Integration
+## Direct Android Phone APK Download
 
-- **Canonical Drawable Asset:** `app/src/main/res/drawable/riko_logo.jpg` (512×512 JPEG preserving the holographic glass orb and white `AI` lettering).
-- **App Launcher Icon:**
-  - Adaptive icons (`res/mipmap-anydpi-v26/ic_launcher.xml` & `ic_launcher_round.xml`) reference `@drawable/riko_logo` via `@drawable/ic_launcher_foreground` over `#040507`.
-  - Density mipmaps (`mipmap-mdpi` through `mipmap-xxxhdpi`) are generated directly from `riko_logo.jpg`.
-- **Welcome Screen (`WelcomeScreen.kt`):** Hero `RikoAnimatedOrb` with live outer-ring animation preview controls.
-- **Dashboard (`DashboardScreen.kt`):** Header branding, central interactive `RikoAnimatedOrb`, conversation avatar bubbles, state controls, and voice/text composer.
-- **Floating Assistant Ball (`FloatingAssistantBall.kt` & `FloatingAssistantService.kt`):** In-app draggable orb HUD plus optional system-wide Android overlay (`SYSTEM_ALERT_WINDOW`) rendering `R.drawable.riko_logo`.
+- **1-Click Phone Download (`RikoAI.apk`):**
+  `https://github.com/shreyanshdv4-netizen/RikoAI/releases/latest/download/RikoAI.apk`
 
-## Outer-Ring State Animations (Around `riko_logo.jpg`)
+## Key Features
 
-All animations render strictly outside the circular boundary (`r >= orbRadius * 1.03f`) of `riko_logo.jpg`:
-
-1. **Listening (`RikoAssistantState.LISTENING`):** Staggered expanding sonar ripple rings and reactive audio halo around the glass perimeter.
-2. **Thinking (`RikoAssistantState.THINKING`):** Counter-rotating holographic comet arcs and six orbiting neural nodes around the orb.
-3. **Speaking (`RikoAssistantState.SPEAKING`):** 36 radial 360-degree harmonic equalizer bars undulating outward from the circular rim.
+- **Real-Time Voice Assistant (`RikoVoiceEngine` + `RikoAiClient`):**
+  - Live speech-to-text (`SpeechRecognizer` with real-time voice amplitude & live partial transcripts).
+  - Multi-turn conversational intelligence powered by `gemini-4-hydrogen` (`Interactions API` + Vertex Express fallback).
+  - Natural spoken replies via Android `TextToSpeech` synchronized with Riko's outer-ring **Speaking** animation.
+- **Hands-Free `"Riko"` Wake Word → Bottom-Center Pop-Up Ball (`WakePopBottomBall`):**
+  - Continuously listens in low-overhead wake-word standby when enabled.
+  - Saying **`"Riko"`** (or `"Hey Riko"`) immediately pops up the holographic Riko orb at the **bottom-center** of the screen with a spring bounce entrance, live speech caption pill, and outer-ring Listening → Thinking → Speaking animations.
+- **Official Logo Asset (`app/src/main/res/drawable/riko_logo.jpg`):**
+  - Preserved untouched across the App Launcher Icon, Welcome Screen, Dashboard, Draggable Floating Assistant Ball, System Overlay (`FloatingAssistantService`), and Bottom-Center Wake-Word Pop-Up Ball.
+  - All animations (**Listening** sonar ripples, **Thinking** counter-rotating orbital comets, **Speaking** 36-bar radial harmonic equalizer) render strictly around the outer perimeter (`r >= orbRadius * 1.03f`).
 
 ## Build & Test
 
+Set `RIKO_API_KEY` in your environment (or `riko.api.key=...` in untracked `local.properties`), then run:
+
 ```bash
-./gradlew assembleDebug testDebugUnitTest
+./gradlew testDebugUnitTest assembleRelease assembleDebug
 ```

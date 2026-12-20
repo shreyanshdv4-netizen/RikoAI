@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.riko.ai.model.RikoAssistantState
 import com.riko.ai.model.RikoMessage
+import com.riko.ai.network.RikoAiClient
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,6 +12,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class RikoScreen {
     WELCOME,
@@ -22,7 +26,13 @@ data class RikoUiState(
     val assistantState: RikoAssistantState = RikoAssistantState.IDLE,
     val floatingBallEnabled: Boolean = true,
     val floatingBallExpanded: Boolean = false,
-    val audioAmplitude: Float = 0.68f,
+    val wakeWordEnabled: Boolean = true,
+    val micPermissionGranted: Boolean = false,
+    val wakePopBallVisible: Boolean = false,
+    val livePartialTranscript: String = "",
+    val wakeBallCaption: String = "Say \"Riko\" anytime…",
+    val audioAmplitude: Float = 0.65f,
+    val showApiKeyDialog: Boolean = false,
     val messages: List<RikoMessage> = defaultMessages()
 ) {
     companion object {
@@ -30,8 +40,8 @@ data class RikoUiState(
             RikoMessage(
                 id = 1L,
                 isFromRiko = true,
-                text = "Hello! I'm Riko AI. Tap my holographic orb or the floating assistant ball anytime to talk.",
-                timestampLabel = "Just now"
+                text = "Hi! I'm Riko AI, connected to live Gemini intelligence. Say \"Riko\" out loud to pop up my holographic assistant orb at the bottom-center of your screen, or tap my orb to talk!",
+                timestampLabel = "Ready"
             )
         )
     }
@@ -39,10 +49,12 @@ data class RikoUiState(
 
 class RikoViewModel : ViewModel() {
 
+    private val aiClient = RikoAiClient()
     private val _uiState = MutableStateFlow(RikoUiState())
     val uiState: StateFlow<RikoUiState> = _uiState.asStateFlow()
 
-    private var flowJob: Job? = null
+    private var requestJob: Job? = null
+    private var autoHideWakeBallJob: Job? = null
     private var nextMessageId = 2L
 
     fun navigateToDashboard() {
@@ -53,13 +65,28 @@ class RikoViewModel : ViewModel() {
         _uiState.update { it.copy(currentScreen = RikoScreen.WELCOME) }
     }
 
-    fun setAssistantState(newState: RikoAssistantState) {
-        flowJob?.cancel()
+    fun setMicPermissionGranted(granted: Boolean) {
+        _uiState.update { it.copy(micPermissionGranted = granted) }
+    }
+
+    fun setShowApiKeyDialog(show: Boolean) {
+        _uiState.update { it.copy(showApiKeyDialog = show) }
+    }
+
+    fun resetConversationHistory() {
+        aiClient.resetConversation()
+        _uiState.update {
+            it.copy(messages = RikoUiState.defaultMessages())
+        }
+    }
+
+    fun setAssistantStateManual(newState: RikoAssistantState) {
+        requestJob?.cancel()
         _uiState.update {
             it.copy(
                 assistantState = newState,
                 audioAmplitude = when (newState) {
-                    RikoAssistantState.IDLE -> 0.35f
+                    RikoAssistantState.IDLE -> 0.38f
                     RikoAssistantState.LISTENING -> 0.82f
                     RikoAssistantState.THINKING -> 0.65f
                     RikoAssistantState.SPEAKING -> 0.90f
@@ -81,97 +108,183 @@ class RikoViewModel : ViewModel() {
         _uiState.update { it.copy(floatingBallExpanded = expanded) }
     }
 
-    fun onOrbTapped(onSpeakReply: ((String) -> Unit)? = null) {
-        val current = _uiState.value.assistantState
-        when (current) {
-            RikoAssistantState.IDLE -> runVoiceInteractionCycle(
-                prompt = "Hey Riko, give me a quick status briefing.",
-                onSpeakReply = onSpeakReply
+    fun setWakeWordEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(wakeWordEnabled = enabled) }
+    }
+
+    /**
+     * Triggered immediately when the user says "Riko" — pops the holographic
+     * Riko ball into the bottom-center of the screen in LISTENING state.
+     */
+    fun onWakeWordDetected() {
+        autoHideWakeBallJob?.cancel()
+        _uiState.update {
+            it.copy(
+                wakePopBallVisible = true,
+                floatingBallExpanded = false,
+                assistantState = RikoAssistantState.LISTENING,
+                livePartialTranscript = "",
+                wakeBallCaption = "I'm listening — go ahead…",
+                audioAmplitude = 0.85f
             )
-            RikoAssistantState.LISTENING -> setAssistantState(RikoAssistantState.THINKING)
-            RikoAssistantState.THINKING -> setAssistantState(RikoAssistantState.SPEAKING)
-            RikoAssistantState.SPEAKING -> setAssistantState(RikoAssistantState.IDLE)
         }
     }
 
-    fun submitPrompt(prompt: String, onSpeakReply: ((String) -> Unit)? = null) {
-        val trimmed = prompt.trim()
-        if (trimmed.isEmpty()) return
-        runVoiceInteractionCycle(prompt = trimmed, onSpeakReply = onSpeakReply)
+    fun dismissWakePopBall() {
+        autoHideWakeBallJob?.cancel()
+        _uiState.update {
+            it.copy(
+                wakePopBallVisible = false,
+                livePartialTranscript = ""
+            )
+        }
     }
 
-    fun runVoiceInteractionCycle(
-        prompt: String,
-        onSpeakReply: ((String) -> Unit)? = null
-    ) {
-        flowJob?.cancel()
-        flowJob = viewModelScope.launch {
-            // 1. Listening animation around riko_logo.jpg
+    fun onActiveVoiceListeningChanged(active: Boolean) {
+        if (active) {
+            autoHideWakeBallJob?.cancel()
             _uiState.update {
                 it.copy(
                     assistantState = RikoAssistantState.LISTENING,
-                    audioAmplitude = 0.85f
+                    wakeBallCaption = if (it.wakePopBallVisible) {
+                        "Listening… speak now"
+                    } else {
+                        it.wakeBallCaption
+                    }
                 )
             }
-            delay(1500L)
-
-            val userMsg = RikoMessage(
-                id = nextMessageId++,
-                isFromRiko = false,
-                text = prompt,
-                timestampLabel = "Now"
-            )
-
-            // 2. Thinking animation around riko_logo.jpg
+        } else if (_uiState.value.assistantState == RikoAssistantState.LISTENING) {
             _uiState.update {
                 it.copy(
-                    assistantState = RikoAssistantState.THINKING,
-                    audioAmplitude = 0.65f,
-                    messages = it.messages + userMsg
+                    assistantState = RikoAssistantState.IDLE,
+                    livePartialTranscript = ""
                 )
             }
-            delay(1600L)
+        }
+    }
 
-            val replyText = buildRikoReply(prompt)
-            val rikoMsg = RikoMessage(
-                id = nextMessageId++,
-                isFromRiko = true,
-                text = replyText,
-                timestampLabel = "Now"
+    fun onLivePartialTranscript(partial: String) {
+        _uiState.update {
+            it.copy(
+                livePartialTranscript = partial,
+                wakeBallCaption = if (partial.isNotBlank()) {
+                    "“$partial”"
+                } else {
+                    it.wakeBallCaption
+                }
             )
+        }
+    }
 
-            // 3. Speaking animation around riko_logo.jpg
+    fun onVoiceAmplitude(amplitude: Float) {
+        _uiState.update { it.copy(audioAmplitude = amplitude) }
+    }
+
+    fun onTtsSpeakingStateChanged(speaking: Boolean) {
+        if (speaking) {
+            autoHideWakeBallJob?.cancel()
             _uiState.update {
                 it.copy(
                     assistantState = RikoAssistantState.SPEAKING,
-                    audioAmplitude = 0.92f,
-                    messages = it.messages + rikoMsg
+                    audioAmplitude = 0.92f
                 )
             }
-            onSpeakReply?.invoke(replyText)
-            delay(2800L)
-
-            // Return smoothly to Ready aura
+        } else {
             _uiState.update {
                 it.copy(
                     assistantState = RikoAssistantState.IDLE,
                     audioAmplitude = 0.40f
                 )
             }
+            if (_uiState.value.wakePopBallVisible) {
+                scheduleWakeBallAutoDismiss(delayMs = 4200L)
+            }
         }
     }
 
-    private fun buildRikoReply(prompt: String): String {
-        val lower = prompt.lowercase()
-        return when {
-            "day" in lower || "brief" in lower || "status" in lower ->
-                "All systems nominal. You have 3 priority tasks lined up, clean focus blocks ahead, and floating assistant standby active."
-            "focus" in lower ->
-                "Focus mode engaged. Notifications are silenced while the Riko floating orb stays docked for instant voice assistance."
-            "reply" in lower || "draft" in lower ->
-                "Draft ready: \"Thanks for the update — I've reviewed the milestones and everything is good to ship.\""
-            else ->
-                "I've processed \"$prompt\". Tap the Riko orb anytime if you'd like to follow up by voice."
+    fun submitUserPrompt(
+        prompt: String,
+        apiKey: String,
+        viaWakeWord: Boolean = false,
+        onThinkingChanged: (Boolean) -> Unit = {},
+        onSpeakReply: (String) -> Boolean = { false }
+    ) {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) return
+
+        requestJob?.cancel()
+        autoHideWakeBallJob?.cancel()
+
+        val timeLabel = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+        val userMsg = RikoMessage(
+            id = nextMessageId++,
+            isFromRiko = false,
+            text = trimmed,
+            timestampLabel = timeLabel
+        )
+
+        _uiState.update {
+            it.copy(
+                wakePopBallVisible = it.wakePopBallVisible || viaWakeWord,
+                assistantState = RikoAssistantState.THINKING,
+                livePartialTranscript = "",
+                wakeBallCaption = "Thinking about “$trimmed”…",
+                audioAmplitude = 0.68f,
+                messages = it.messages + userMsg
+            )
+        }
+
+        requestJob = viewModelScope.launch {
+            onThinkingChanged(true)
+            val result = aiClient.chat(userMessage = trimmed, apiKey = apiKey)
+            onThinkingChanged(false)
+
+            val replyText = result.getOrElse { err ->
+                "I couldn't reach Gemini right now (${err.message ?: "network error"}). Please check your internet connection or API key settings."
+            }
+
+            val replyTime = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+            val rikoMsg = RikoMessage(
+                id = nextMessageId++,
+                isFromRiko = true,
+                text = replyText,
+                timestampLabel = replyTime
+            )
+
+            _uiState.update {
+                it.copy(
+                    assistantState = RikoAssistantState.SPEAKING,
+                    wakeBallCaption = replyText,
+                    audioAmplitude = 0.92f,
+                    messages = it.messages + rikoMsg
+                )
+            }
+
+            val ttsStarted = onSpeakReply(replyText)
+            if (!ttsStarted) {
+                // Fallback speaking animation window if device TTS engine is silent/unavailable
+                val approxDurationMs = (replyText.length * 45L).coerceIn(2200L, 5500L)
+                delay(approxDurationMs)
+                _uiState.update {
+                    it.copy(
+                        assistantState = RikoAssistantState.IDLE,
+                        audioAmplitude = 0.40f
+                    )
+                }
+                if (_uiState.value.wakePopBallVisible) {
+                    scheduleWakeBallAutoDismiss(delayMs = 3500L)
+                }
+            }
+        }
+    }
+
+    private fun scheduleWakeBallAutoDismiss(delayMs: Long) {
+        autoHideWakeBallJob?.cancel()
+        autoHideWakeBallJob = viewModelScope.launch {
+            delay(delayMs)
+            if (_uiState.value.assistantState == RikoAssistantState.IDLE) {
+                _uiState.update { it.copy(wakePopBallVisible = false) }
+            }
         }
     }
 }
