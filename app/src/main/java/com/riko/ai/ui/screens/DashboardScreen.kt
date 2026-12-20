@@ -24,10 +24,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -79,17 +82,20 @@ import com.riko.ai.ui.theme.RikoTextSecondary
 import com.riko.ai.ui.theme.RikoViolet
 import com.riko.ai.viewmodel.RikoUiState
 
-private val QUICK_PROMPTS = listOf(
-    "Who are you and what can you help me with?",
-    "Give me 3 quick productivity tips for today",
-    "Explain black holes in 2 simple sentences",
-    "Tell me a short clever joke"
+private val QUICK_CONTROL_COMMANDS = listOf(
+    "Open YouTube",
+    "Install Telegram",
+    "Search what is a star",
+    "Search lo-fi music on YouTube",
+    "Open Wi-Fi settings",
+    "Tell me a fun fact like a human friend"
 )
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
     uiState: RikoUiState,
+    amplitudeProvider: () -> Float,
     maskedApiKeyLabel: String,
     hasCustomKeyOverride: Boolean,
     onSaveCustomApiKey: (String) -> Unit,
@@ -98,6 +104,9 @@ fun DashboardScreen(
     onSelectState: (RikoAssistantState) -> Unit,
     onOrbTapped: () -> Unit,
     onSendPrompt: (String) -> Unit,
+    onToggleConversationMode: (Boolean) -> Unit,
+    onStartOrStopConversation: () -> Unit,
+    onToggleBackgroundService: (Boolean) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
     onTestWakeWordPopUp: () -> Unit,
     onRequestMicPermission: () -> Unit,
@@ -142,7 +151,7 @@ fun DashboardScreen(
                 )
             )
     ) {
-        // Dashboard Top Header with official Riko AI logo + API key & reset controls
+        // Dashboard Top Header
         Surface(
             color = RikoCardGlass.copy(alpha = 0.92f),
             border = BorderStroke(1.dp, RikoCardBorder)
@@ -164,18 +173,21 @@ fun DashboardScreen(
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Riko AI Live Assistant",
+                        text = "Riko AI Assistant",
                         color = RikoTextPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp
                     )
+                    val subStatus = buildString {
+                        append(uiState.assistantState.label)
+                        if (uiState.conversationActive) append(" • Hands-Free Talk")
+                        else if (uiState.backgroundServiceEnabled && uiState.micPermissionGranted) {
+                            append(" • Background ON")
+                        }
+                    }
                     Text(
-                        text = if (uiState.wakeWordEnabled && uiState.micPermissionGranted) {
-                            "${uiState.assistantState.label} • Wake word \"Riko\" ON"
-                        } else {
-                            uiState.assistantState.label
-                        },
-                        color = RikoCyan,
+                        text = subStatus,
+                        color = if (uiState.conversationActive) RikoMagenta else RikoCyan,
                         fontSize = 11.sp
                     )
                 }
@@ -213,8 +225,8 @@ fun DashboardScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Central Riko AI Live Voice Stage (Listening, Thinking, Speaking around riko_logo.jpg)
-            item {
+            // Central Riko AI Stage
+            item(key = "hero_orb_stage") {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     color = RikoCardGlass.copy(alpha = 0.86f),
@@ -229,21 +241,30 @@ fun DashboardScreen(
                     ) {
                         RikoAnimatedOrb(
                             state = uiState.assistantState,
-                            orbSize = 128.dp,
-                            amplitude = uiState.audioAmplitude,
+                            orbSize = 124.dp,
+                            amplitudeProvider = amplitudeProvider,
                             onClick = onOrbTapped
                         )
 
                         Text(
-                            text = uiState.assistantState.label,
+                            text = if (uiState.conversationActive &&
+                                uiState.assistantState == RikoAssistantState.LISTENING
+                            ) {
+                                "Listening (Waits until you finish)…"
+                            } else {
+                                uiState.assistantState.label
+                            },
                             color = RikoTextPrimary,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center
                         )
-                        Spacer(modifier = Modifier.height(3.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (uiState.livePartialTranscript.isNotBlank()) {
                                 "“${uiState.livePartialTranscript}”"
+                            } else if (uiState.conversationActive) {
+                                "Hands-Free Conversation Mode active — no need to tap mic again"
                             } else {
                                 uiState.assistantState.subtitle
                             },
@@ -263,7 +284,43 @@ fun DashboardScreen(
 
                         Spacer(modifier = Modifier.height(12.dp))
 
-                        // Direct state preview pills for testing Listening, Thinking, Speaking rings
+                        // Start / Stop Hands-Free Human Conversation button
+                        Button(
+                            onClick = onStartOrStopConversation,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (uiState.conversationActive) {
+                                    RikoMagenta
+                                } else {
+                                    RikoCyan
+                                },
+                                contentColor = RikoObsidian
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = if (uiState.conversationActive) {
+                                    Icons.Default.Stop
+                                } else {
+                                    Icons.Default.Forum
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (uiState.conversationActive) {
+                                    "Stop Hands-Free Conversation"
+                                } else {
+                                    "Start Hands-Free Conversation Mode"
+                                },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(
                                 8.dp,
@@ -302,13 +359,61 @@ fun DashboardScreen(
                 }
             }
 
-            // "Say 'Riko'" Wake-Word -> Bottom-Center Pop-Up Ball Card
-            item {
+            // Card 1: Repetitive Listening Conversation Mode
+            item(key = "conversation_mode_card") {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     color = RikoCardGlass.copy(alpha = 0.90f),
                     shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, RikoCyan.copy(alpha = 0.45f))
+                    border = BorderStroke(1.dp, RikoMagenta.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Forum,
+                            contentDescription = null,
+                            tint = RikoMagenta,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Conversation Mode (Auto Re-Listen)",
+                                color = RikoTextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = "Waits until you finish your question, answers like a human, and automatically listens again without tapping mic.",
+                                color = RikoTextSecondary,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = uiState.conversationModeEnabled,
+                            onCheckedChange = onToggleConversationMode,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = RikoObsidian,
+                                checkedTrackColor = RikoMagenta
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Card 2: Background Phone Control & "Riko" Wake-Word System
+            item(key = "background_control_card") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = RikoCardGlass.copy(alpha = 0.90f),
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, RikoCyan.copy(alpha = 0.48f))
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Row(
@@ -316,7 +421,7 @@ fun DashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = Icons.Default.RecordVoiceOver,
+                                imageVector = Icons.Default.PhoneAndroid,
                                 contentDescription = null,
                                 tint = RikoCyan,
                                 modifier = Modifier.size(26.dp)
@@ -324,19 +429,52 @@ fun DashboardScreen(
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Say “Riko” Wake-Word Pop-Up",
+                                    text = "Background Phone Control System",
                                     color = RikoTextPrimary,
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 14.sp
                                 )
                                 Text(
-                                    text = if (uiState.micPermissionGranted) {
-                                        "Pops up Riko ball at bottom-center when you say “Riko”"
-                                    } else {
-                                        "Enable microphone so Riko can hear “Riko” hands-free"
-                                    },
+                                    text = "Works in background: say “Riko open YouTube”, “Riko install…”, or “Riko search what is a star”",
                                     color = RikoTextSecondary,
-                                    fontSize = 12.sp
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                            Switch(
+                                checked = uiState.backgroundServiceEnabled,
+                                onCheckedChange = onToggleBackgroundService,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = RikoObsidian,
+                                    checkedTrackColor = RikoCyan
+                                )
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.RecordVoiceOver,
+                                contentDescription = null,
+                                tint = RikoViolet,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "“Riko” Wake-Word Bottom-Center Ball",
+                                    color = RikoTextPrimary,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = "Pops Riko ball at bottom-center whenever you say “Riko”",
+                                    color = RikoTextSecondary,
+                                    fontSize = 11.sp
                                 )
                             }
                             Switch(
@@ -344,7 +482,7 @@ fun DashboardScreen(
                                 onCheckedChange = onToggleWakeWord,
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = RikoObsidian,
-                                    checkedTrackColor = RikoCyan
+                                    checkedTrackColor = RikoViolet
                                 )
                             )
                         }
@@ -386,99 +524,97 @@ fun DashboardScreen(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text(
-                                    text = "Pop Bottom-Center Ball",
+                                    text = "Pop Bottom-Center",
                                     color = RikoCyan,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
-                        }
-                    }
-                }
-            }
 
-            // Floating Assistant Ball Control Card
-            item {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = RikoCardGlass.copy(alpha = 0.88f),
-                    shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, RikoCardBorder)
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Image(
-                                painter = painterResource(id = OFFICIAL_RIKO_LOGO_RES),
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Draggable Floating Assistant Ball",
-                                    color = RikoTextPrimary,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 14.sp
+                            OutlinedButton(
+                                onClick = onLaunchSystemOverlay,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, RikoViolet.copy(alpha = 0.65f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                    contentDescription = null,
+                                    tint = RikoViolet,
+                                    modifier = Modifier.size(15.dp)
                                 )
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Edge-docked draggable orb + system overlay",
-                                    color = RikoTextSecondary,
+                                    text = "Overlay",
+                                    color = RikoTextPrimary,
                                     fontSize = 12.sp
                                 )
                             }
-                            Switch(
-                                checked = uiState.floatingBallEnabled,
-                                onCheckedChange = onToggleFloatingBall,
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = RikoObsidian,
-                                    checkedTrackColor = RikoCyan
-                                )
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        OutlinedButton(
-                            onClick = onLaunchSystemOverlay,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, RikoViolet.copy(alpha = 0.65f)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                contentDescription = null,
-                                tint = RikoCyan,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Pin System-Wide Overlay Orb",
-                                color = RikoTextPrimary,
-                                fontSize = 12.sp
-                            )
                         }
                     }
                 }
             }
 
-            // Quick Prompt Chips
-            item {
+            // Optional In-App Edge Floating Ball Toggle
+            item(key = "floating_ball_toggle_card") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = RikoCardGlass.copy(alpha = 0.85f),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, RikoCardBorder)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Image(
+                            painter = painterResource(id = OFFICIAL_RIKO_LOGO_RES),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "In-App Draggable Side Orb",
+                                color = RikoTextPrimary,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = "Keep an extra draggable Riko ball inside the dashboard",
+                                color = RikoTextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Switch(
+                            checked = uiState.floatingBallEnabled,
+                            onCheckedChange = onToggleFloatingBall,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = RikoObsidian,
+                                checkedTrackColor = RikoCyan
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Quick Phone Control & Question Chips
+            item(key = "quick_command_chips") {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    QUICK_PROMPTS.forEach { prompt ->
+                    QUICK_CONTROL_COMMANDS.forEach { cmd ->
                         AssistChip(
-                            onClick = { onSendPrompt(prompt) },
+                            onClick = { onSendPrompt(cmd) },
                             label = {
                                 Text(
-                                    text = prompt,
+                                    text = cmd,
                                     color = RikoTextPrimary,
                                     fontSize = 12.sp
                                 )
@@ -492,14 +628,13 @@ fun DashboardScreen(
                 }
             }
 
-            // Conversation Feed with Riko avatar using riko_logo.jpg
+            // Conversation Feed
             items(uiState.messages, key = { it.id }) { msg ->
                 MessageBubble(message = msg)
             }
 
-            // Extra bottom spacer so messages stay readable above the pop-up ball
-            item {
-                Spacer(modifier = Modifier.height(if (uiState.wakePopBallVisible) 180.dp else 20.dp))
+            item(key = "bottom_spacer") {
+                Spacer(modifier = Modifier.height(if (uiState.wakePopBallVisible) 185.dp else 20.dp))
             }
         }
 
@@ -531,7 +666,7 @@ fun DashboardScreen(
                     onValueChange = { inputText = it },
                     placeholder = {
                         Text(
-                            text = "Say “Riko” or type anything…",
+                            text = "Try “open YouTube” or ask anything…",
                             color = RikoTextSecondary,
                             fontSize = 14.sp
                         )

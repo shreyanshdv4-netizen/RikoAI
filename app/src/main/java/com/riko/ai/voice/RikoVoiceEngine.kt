@@ -7,18 +7,23 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import androidx.core.content.ContextCompat
 import com.riko.ai.network.RikoAiClient
 import java.util.Locale
 
 /**
- * Coordinates Android SpeechRecognizer (both continuous passive "Riko" wake-word
- * listening and active voice command capture) and Android TextToSpeech output.
+ * Coordinates Android SpeechRecognizer and human-like TextToSpeech with:
+ * 1. Continuous Conversation Mode (repetitive listening after every Riko reply without re-clicking mic)
+ * 2. Human Turn-Waiting ([RikoTurnDetector] buffers mid-sentence breath pauses until the question finishes)
+ * 3. Always-on "Riko" wake-word detection (works in foreground & [com.riko.ai.service.RikoBackgroundService])
+ * 4. Throttled amplitude updates & debounced binder calls for zero lag
  */
 class RikoVoiceEngine(
     private val context: Context,
@@ -28,6 +33,7 @@ class RikoVoiceEngine(
     private val onAmplitudeChanged: (Float) -> Unit,
     private val onCommandFinalized: (command: String, viaWakeWord: Boolean) -> Unit,
     private val onSpeakingChanged: (Boolean) -> Unit,
+    private val onConversationAutoPaused: () -> Unit,
     private val onVoiceError: (String) -> Unit
 ) {
     private enum class ListenMode {
@@ -36,6 +42,7 @@ class RikoVoiceEngine(
         ACTIVE_COMMAND
     }
 
+    private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
@@ -43,6 +50,10 @@ class RikoVoiceEngine(
 
     private var listenMode: ListenMode = ListenMode.NONE
     private var wakeWordStandbyEnabled: Boolean = true
+    private var conversationModeEnabled: Boolean = true
+    private var conversationSessionActive: Boolean = false
+    private var consecutiveSilentTurns: Int = 0
+
     private var isCurrentlySpeaking: Boolean = false
     private var isBusyThinking: Boolean = false
 
@@ -50,23 +61,38 @@ class RikoVoiceEngine(
     private var activeSessionFromWakeWord: Boolean = false
     private var latestPartialText: String = ""
 
-    private val restartWakeRunnable = Runnable {
-        if (wakeWordStandbyEnabled &&
-            !isCurrentlySpeaking &&
-            !isBusyThinking &&
-            listenMode == ListenMode.NONE &&
-            hasMicPermission()
-        ) {
-            startRecognizerInternal(ListenMode.PASSIVE_WAKE, fromWake = false)
+    // Human turn-waiting buffer for mid-question pauses
+    private var bufferedQuestionPrefix: String = ""
+    private var waitingForQuestionContinuation: Boolean = false
+
+    // Throttling timestamp to prevent UI lag from 50Hz RMS callbacks
+    private var lastAmplitudeDispatchMs: Long = 0L
+
+    private val startScheduledListenerRunnable = Runnable {
+        if (isCurrentlySpeaking || isBusyThinking || !hasMicPermission()) return@Runnable
+        if (listenMode != ListenMode.NONE) return@Runnable
+
+        if (conversationModeEnabled && conversationSessionActive) {
+            startRecognizerInternal(
+                targetMode = ListenMode.ACTIVE_COMMAND,
+                fromWake = activeSessionFromWakeWord,
+                keepBuffer = waitingForQuestionContinuation
+            )
+        } else if (wakeWordStandbyEnabled) {
+            startRecognizerInternal(
+                targetMode = ListenMode.PASSIVE_WAKE,
+                fromWake = false,
+                keepBuffer = false
+            )
         }
     }
 
     init {
-        initTts()
+        initHumanTts()
     }
 
-    private fun initTts() {
-        textToSpeech = TextToSpeech(context.applicationContext) { status ->
+    private fun initHumanTts() {
+        textToSpeech = TextToSpeech(appContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 val tts = textToSpeech ?: return@TextToSpeech
                 val localeResult = tts.setLanguage(Locale.getDefault())
@@ -75,7 +101,30 @@ class RikoVoiceEngine(
                 ) {
                     tts.setLanguage(Locale.US)
                 }
-                tts.setSpeechRate(1.03f)
+
+                // Select highest-quality local offline English voice for zero-lag human speech
+                runCatching {
+                    val targetLang = tts.voice?.locale?.language ?: "en"
+                    val bestVoice = tts.voices
+                        ?.filter { v ->
+                            !v.isNetworkConnectionRequired &&
+                                v.locale.language.equals(targetLang, ignoreCase = true)
+                        }
+                        ?.maxByOrNull { v ->
+                            var score = v.quality
+                            if (v.quality >= Voice.QUALITY_HIGH) score += 200
+                            if (!v.features.contains("legacySetLanguageVoice")) score += 50
+                            score
+                        }
+                    if (bestVoice != null) {
+                        tts.voice = bestVoice
+                    }
+                }
+
+                // Natural warm human cadence
+                tts.setSpeechRate(0.99f)
+                tts.setPitch(1.02f)
+
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         mainHandler.post {
@@ -88,7 +137,8 @@ class RikoVoiceEngine(
                         mainHandler.post {
                             isCurrentlySpeaking = false
                             onSpeakingChanged(false)
-                            schedulePassiveWakeIfNeeded(delayMs = 450L)
+                            // Repetitive listening: automatically re-open mic right after Riko finishes talking!
+                            scheduleNextListenWindow(delayMs = 340L)
                         }
                     }
 
@@ -97,7 +147,7 @@ class RikoVoiceEngine(
                         mainHandler.post {
                             isCurrentlySpeaking = false
                             onSpeakingChanged(false)
-                            schedulePassiveWakeIfNeeded(delayMs = 550L)
+                            scheduleNextListenWindow(delayMs = 450L)
                         }
                     }
                 })
@@ -108,17 +158,33 @@ class RikoVoiceEngine(
 
     fun hasMicPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
-            context,
+            appContext,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    fun setConversationModeEnabled(enabled: Boolean) {
+        conversationModeEnabled = enabled
+        if (!enabled) {
+            conversationSessionActive = false
+            bufferedQuestionPrefix = ""
+            waitingForQuestionContinuation = false
+            if (listenMode == ListenMode.ACTIVE_COMMAND) {
+                stopRecognizerInternal()
+                onActiveListeningChanged(false)
+                scheduleNextListenWindow(delayMs = 300L)
+            }
+        }
+    }
+
+    fun isConversationSessionActive(): Boolean = conversationSessionActive
+
     fun setWakeWordStandbyEnabled(enabled: Boolean) {
         wakeWordStandbyEnabled = enabled
-        mainHandler.removeCallbacks(restartWakeRunnable)
+        mainHandler.removeCallbacks(startScheduledListenerRunnable)
         if (enabled) {
             if (listenMode == ListenMode.NONE && !isCurrentlySpeaking && !isBusyThinking) {
-                schedulePassiveWakeIfNeeded(delayMs = 200L)
+                scheduleNextListenWindow(delayMs = 220L)
             }
         } else if (listenMode == ListenMode.PASSIVE_WAKE) {
             stopRecognizerInternal()
@@ -130,13 +196,14 @@ class RikoVoiceEngine(
         if (thinking) {
             stopRecognizerInternal()
         } else if (!isCurrentlySpeaking) {
-            schedulePassiveWakeIfNeeded(delayMs = 450L)
+            scheduleNextListenWindow(delayMs = 350L)
         }
     }
 
     /**
-     * Starts immediate active voice capture (e.g., user tapped the Riko orb, mic button,
-     * floating ball, or said the "Riko" wake word).
+     * Starts immediate active voice capture. When [conversationModeEnabled] is true,
+     * this also activates repetitive back-and-forth conversation so the user doesn't
+     * have to tap the mic again after Riko responds.
      */
     fun startActiveVoiceCapture(fromWakeWord: Boolean = false) {
         if (!hasMicPermission()) {
@@ -144,14 +211,36 @@ class RikoVoiceEngine(
             return
         }
         stopSpeaking()
-        mainHandler.removeCallbacks(restartWakeRunnable)
-        startRecognizerInternal(ListenMode.ACTIVE_COMMAND, fromWake = fromWakeWord)
+        mainHandler.removeCallbacks(startScheduledListenerRunnable)
+        conversationSessionActive = conversationModeEnabled
+        consecutiveSilentTurns = 0
+        bufferedQuestionPrefix = ""
+        waitingForQuestionContinuation = false
+
+        // Short 130ms binder gap avoids SpeechRecognizer stutter on Android 12-15
+        stopRecognizerInternal()
+        mainHandler.postDelayed({
+            if (!isBusyThinking && !isCurrentlySpeaking) {
+                startRecognizerInternal(
+                    targetMode = ListenMode.ACTIVE_COMMAND,
+                    fromWake = fromWakeWord,
+                    keepBuffer = false
+                )
+            }
+        }, 130L)
     }
 
+    /**
+     * Ends active repetitive listening and returns to passive "Riko" wake-word standby.
+     */
     fun stopActiveListeningAndResumeStandby() {
+        conversationSessionActive = false
+        consecutiveSilentTurns = 0
+        bufferedQuestionPrefix = ""
+        waitingForQuestionContinuation = false
         stopRecognizerInternal()
         onActiveListeningChanged(false)
-        schedulePassiveWakeIfNeeded(delayMs = 500L)
+        scheduleNextListenWindow(delayMs = 450L)
     }
 
     fun speakReply(rawText: String): Boolean {
@@ -174,7 +263,7 @@ class RikoVoiceEngine(
         if (res == TextToSpeech.ERROR) {
             isCurrentlySpeaking = false
             onSpeakingChanged(false)
-            schedulePassiveWakeIfNeeded(delayMs = 500L)
+            scheduleNextListenWindow(delayMs = 450L)
             return false
         }
         return true
@@ -188,53 +277,61 @@ class RikoVoiceEngine(
         }
     }
 
-    fun onAppResumed() {
-        if (wakeWordStandbyEnabled && hasMicPermission() && listenMode == ListenMode.NONE) {
-            schedulePassiveWakeIfNeeded(delayMs = 350L)
+    fun onForegroundOrServiceActive() {
+        if (hasMicPermission() && listenMode == ListenMode.NONE && !isCurrentlySpeaking && !isBusyThinking) {
+            scheduleNextListenWindow(delayMs = 300L)
         }
     }
 
-    fun onAppPaused() {
-        mainHandler.removeCallbacks(restartWakeRunnable)
+    fun pauseAllListening() {
+        mainHandler.removeCallbacks(startScheduledListenerRunnable)
+        conversationSessionActive = false
+        bufferedQuestionPrefix = ""
+        waitingForQuestionContinuation = false
         stopRecognizerInternal()
+        onActiveListeningChanged(false)
     }
 
     fun destroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        runCatching {
-            speechRecognizer?.destroy()
-        }
+        runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
         textToSpeech?.stop()
         textToSpeech?.shutdown()
         textToSpeech = null
     }
 
-    private fun schedulePassiveWakeIfNeeded(delayMs: Long) {
-        mainHandler.removeCallbacks(restartWakeRunnable)
-        if (wakeWordStandbyEnabled && !isCurrentlySpeaking && !isBusyThinking && hasMicPermission()) {
-            mainHandler.postDelayed(restartWakeRunnable, delayMs)
+    fun scheduleNextListenWindow(delayMs: Long) {
+        mainHandler.removeCallbacks(startScheduledListenerRunnable)
+        if (!isCurrentlySpeaking && !isBusyThinking && hasMicPermission()) {
+            if ((conversationModeEnabled && conversationSessionActive) || wakeWordStandbyEnabled) {
+                mainHandler.postDelayed(startScheduledListenerRunnable, delayMs)
+            }
         }
     }
 
     private fun ensureRecognizer(): SpeechRecognizer? {
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
             return null
         }
         if (speechRecognizer == null) {
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
                 setRecognitionListener(recognitionListener)
             }
         }
         return speechRecognizer
     }
 
-    private fun startRecognizerInternal(targetMode: ListenMode, fromWake: Boolean) {
+    private fun startRecognizerInternal(
+        targetMode: ListenMode,
+        fromWake: Boolean,
+        keepBuffer: Boolean
+    ) {
         stopRecognizerInternal()
         val recognizer = ensureRecognizer()
         if (recognizer == null) {
             if (targetMode == ListenMode.ACTIVE_COMMAND) {
-                onVoiceError("Google Speech Recognition service is unavailable on this device.")
+                onVoiceError("Speech recognition service is unavailable on this device.")
             }
             return
         }
@@ -243,10 +340,18 @@ class RikoVoiceEngine(
         wakeTriggeredInCurrentUtterance = false
         activeSessionFromWakeWord = fromWake
         latestPartialText = ""
+        if (!keepBuffer) {
+            bufferedQuestionPrefix = ""
+            waitingForQuestionContinuation = false
+        }
 
         if (targetMode == ListenMode.ACTIVE_COMMAND) {
             onActiveListeningChanged(true)
-            onPartialTranscript("")
+            if (keepBuffer && bufferedQuestionPrefix.isNotBlank()) {
+                onPartialTranscript("$bufferedQuestionPrefix …")
+            } else {
+                onPartialTranscript("")
+            }
         }
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -256,18 +361,21 @@ class RikoVoiceEngine(
             )
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
+
             if (targetMode == ListenMode.PASSIVE_WAKE) {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
                 putExtra(
                     RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                    900L
+                    1100L
                 )
             } else {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
+                // Generous human turn-waiting silence windows so Riko never cuts off your question!
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2900L)
                 putExtra(
                     RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                    1200L
+                    2300L
                 )
             }
         }
@@ -276,12 +384,8 @@ class RikoVoiceEngine(
             recognizer.startListening(intent)
         }.onFailure {
             listenMode = ListenMode.NONE
-            if (targetMode == ListenMode.ACTIVE_COMMAND) {
-                onActiveListeningChanged(false)
-                onVoiceError("Could not start microphone listener.")
-            } else {
-                schedulePassiveWakeIfNeeded(delayMs = 1500L)
-            }
+            resetRecognizerInstance()
+            scheduleNextListenWindow(delayMs = 1200L)
         }
     }
 
@@ -305,8 +409,13 @@ class RikoVoiceEngine(
 
         override fun onRmsChanged(rmsdB: Float) {
             if (listenMode == ListenMode.ACTIVE_COMMAND || wakeTriggeredInCurrentUtterance) {
-                val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.22f, 1.0f)
-                onAmplitudeChanged(normalized)
+                val now = SystemClock.uptimeMillis()
+                // Throttle to ~11fps max to keep CPU & UI 100% lag-free
+                if (now - lastAmplitudeDispatchMs >= 90L) {
+                    lastAmplitudeDispatchMs = now
+                    val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.22f, 1.0f)
+                    onAmplitudeChanged(normalized)
+                }
             }
         }
 
@@ -321,7 +430,8 @@ class RikoVoiceEngine(
             listenMode = ListenMode.NONE
 
             if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                error == SpeechRecognizer.ERROR_CLIENT
+                error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_SERVER
             ) {
                 resetRecognizerInstance()
             }
@@ -330,30 +440,62 @@ class RikoVoiceEngine(
                 if (hadWake) {
                     val cmd = RikoWakeWordMatcher.extractCommandAfterWakeWord(fallbackPartial)
                     if (cmd.isNotBlank()) {
+                        conversationSessionActive = conversationModeEnabled
                         onActiveListeningChanged(false)
                         onCommandFinalized(cmd, true)
                         return
                     }
-                    // User said "Riko" then paused -> immediately listen for their command!
-                    startRecognizerInternal(ListenMode.ACTIVE_COMMAND, fromWake = true)
+                    conversationSessionActive = conversationModeEnabled
+                    mainHandler.postDelayed({
+                        startRecognizerInternal(
+                            targetMode = ListenMode.ACTIVE_COMMAND,
+                            fromWake = true,
+                            keepBuffer = false
+                        )
+                    }, 140L)
                     return
                 }
-                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1600L else 650L
-                schedulePassiveWakeIfNeeded(delayMs = backoff)
+                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1400L else 550L
+                scheduleNextListenWindow(delayMs = backoff)
             } else if (failedMode == ListenMode.ACTIVE_COMMAND) {
-                if (fallbackPartial.isNotBlank()) {
+                // If we were waiting for the user to finish a mid-sentence pause and they stopped talking,
+                // combine and submit their buffered question right away!
+                val combined = RikoTurnDetector.combineBufferedParts(
+                    bufferedQuestionPrefix,
+                    fallbackPartial
+                )
+                if (combined.isNotBlank()) {
+                    bufferedQuestionPrefix = ""
+                    waitingForQuestionContinuation = false
+                    consecutiveSilentTurns = 0
                     onActiveListeningChanged(false)
-                    onCommandFinalized(fallbackPartial, activeSessionFromWakeWord)
+                    onCommandFinalized(combined, activeSessionFromWakeWord)
                     return
                 }
-                onActiveListeningChanged(false)
-                if (error != SpeechRecognizer.ERROR_NO_MATCH &&
-                    error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
-                    error != SpeechRecognizer.ERROR_CLIENT
+
+                // In Conversation Mode, automatically keep listening through silent pauses without clicking mic!
+                if (conversationModeEnabled && conversationSessionActive &&
+                    (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                        error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_CLIENT)
                 ) {
-                    onVoiceError("Voice capture interrupted (code $error). Tap the Riko orb to retry.")
+                    consecutiveSilentTurns++
+                    if (consecutiveSilentTurns <= MAX_SILENT_CONVERSATION_CYCLES) {
+                        scheduleNextListenWindow(delayMs = 280L)
+                        return
+                    } else {
+                        // Gently rest into "Riko" wake-word standby after ~45s of total silence
+                        conversationSessionActive = false
+                        consecutiveSilentTurns = 0
+                        onActiveListeningChanged(false)
+                        onConversationAutoPaused()
+                        scheduleNextListenWindow(delayMs = 500L)
+                        return
+                    }
                 }
-                schedulePassiveWakeIfNeeded(delayMs = 600L)
+
+                onActiveListeningChanged(false)
+                scheduleNextListenWindow(delayMs = 600L)
             }
         }
 
@@ -379,29 +521,87 @@ class RikoVoiceEngine(
                     if (!hadWake) {
                         onWakeWordTriggered()
                     }
+                    conversationSessionActive = conversationModeEnabled
+                    consecutiveSilentTurns = 0
                     val command = RikoWakeWordMatcher.extractCommandAfterWakeWord(matchedCandidate)
                     if (command.isNotBlank()) {
-                        onActiveListeningChanged(false)
-                        onCommandFinalized(command, true)
+                        if (RikoTurnDetector.seemsIncompleteQuestion(command)) {
+                            // User said "Riko can you..." and paused mid-thought -> wait for the rest!
+                            bufferedQuestionPrefix = command
+                            waitingForQuestionContinuation = true
+                            mainHandler.postDelayed({
+                                startRecognizerInternal(
+                                    targetMode = ListenMode.ACTIVE_COMMAND,
+                                    fromWake = true,
+                                    keepBuffer = true
+                                )
+                            }, 140L)
+                        } else {
+                            onActiveListeningChanged(false)
+                            onCommandFinalized(command, true)
+                        }
                     } else {
-                        // User just said "Riko" -> stay popped up at bottom-center and capture their question!
-                        startRecognizerInternal(ListenMode.ACTIVE_COMMAND, fromWake = true)
+                        mainHandler.postDelayed({
+                            startRecognizerInternal(
+                                targetMode = ListenMode.ACTIVE_COMMAND,
+                                fromWake = true,
+                                keepBuffer = false
+                            )
+                        }, 140L)
                     }
                 } else {
-                    schedulePassiveWakeIfNeeded(delayMs = 350L)
+                    scheduleNextListenWindow(delayMs = 300L)
                 }
             } else if (finishedMode == ListenMode.ACTIVE_COMMAND) {
-                onActiveListeningChanged(false)
                 if (topText.isNotBlank()) {
-                    // Strip leading "Riko" if the user repeated the wake word in active mode
-                    val cleaned = if (RikoWakeWordMatcher.containsWakeWord(topText)) {
+                    consecutiveSilentTurns = 0
+                    val stripped = if (!waitingForQuestionContinuation &&
+                        RikoWakeWordMatcher.containsWakeWord(topText)
+                    ) {
                         RikoWakeWordMatcher.extractCommandAfterWakeWord(topText).ifBlank { topText }
                     } else {
                         topText
                     }
-                    onCommandFinalized(cleaned, wasFromWake)
+
+                    val combined = RikoTurnDetector.combineBufferedParts(
+                        bufferedQuestionPrefix,
+                        stripped
+                    )
+
+                    // Wait for user to finish question if this was a mid-sentence breath pause!
+                    if (!waitingForQuestionContinuation &&
+                        RikoTurnDetector.seemsIncompleteQuestion(combined)
+                    ) {
+                        bufferedQuestionPrefix = combined
+                        waitingForQuestionContinuation = true
+                        onPartialTranscript("$combined …")
+                        mainHandler.postDelayed({
+                            startRecognizerInternal(
+                                targetMode = ListenMode.ACTIVE_COMMAND,
+                                fromWake = wasFromWake,
+                                keepBuffer = true
+                            )
+                        }, 140L)
+                        return
+                    }
+
+                    bufferedQuestionPrefix = ""
+                    waitingForQuestionContinuation = false
+                    onActiveListeningChanged(false)
+                    onCommandFinalized(combined, wasFromWake)
+                } else if (bufferedQuestionPrefix.isNotBlank()) {
+                    val flushed = bufferedQuestionPrefix
+                    bufferedQuestionPrefix = ""
+                    waitingForQuestionContinuation = false
+                    onActiveListeningChanged(false)
+                    onCommandFinalized(flushed, wasFromWake)
                 } else {
-                    schedulePassiveWakeIfNeeded(delayMs = 500L)
+                    if (conversationModeEnabled && conversationSessionActive) {
+                        scheduleNextListenWindow(delayMs = 280L)
+                    } else {
+                        onActiveListeningChanged(false)
+                        scheduleNextListenWindow(delayMs = 450L)
+                    }
                 }
             }
         }
@@ -420,6 +620,7 @@ class RikoVoiceEngine(
                     RikoWakeWordMatcher.containsWakeWord(partial)
                 ) {
                     wakeTriggeredInCurrentUtterance = true
+                    conversationSessionActive = conversationModeEnabled
                     onWakeWordTriggered()
                     onActiveListeningChanged(true)
                 }
@@ -428,10 +629,19 @@ class RikoVoiceEngine(
                     onPartialTranscript(afterWake.ifEmpty { "Riko…" })
                 }
             } else if (listenMode == ListenMode.ACTIVE_COMMAND) {
-                onPartialTranscript(partial)
+                consecutiveSilentTurns = 0
+                val display = RikoTurnDetector.combineBufferedParts(
+                    bufferedQuestionPrefix,
+                    partial
+                )
+                onPartialTranscript(display)
             }
         }
 
         override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    companion object {
+        private const val MAX_SILENT_CONVERSATION_CYCLES = 6
     }
 }

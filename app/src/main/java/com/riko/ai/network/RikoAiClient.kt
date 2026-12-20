@@ -10,9 +10,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Real-time conversational AI client powered by Gemini (`gemini-4-hydrogen` / `gemini-3.5-flash-lite`).
- * Supports Google AI Studio Authorization Keys (`AQ.*`) over the Gemini Interactions API (`v1/interactions`)
- * with automatic fallback to Vertex AI Express Mode (`aiplatform.googleapis.com`) for cloud-scoped `AQ.*` keys.
+ * Low-latency conversational AI client powered by Gemini (`gemini-4-hydrogen` / `gemini-3.5-flash-lite`).
+ * Caches the fastest working endpoint route across turns to eliminate multi-hop lag.
  */
 class RikoAiClient {
 
@@ -26,7 +25,6 @@ class RikoAiClient {
 
     private var previousInteractionId: String? = null
     private val localHistory = ArrayDeque<Turn>()
-    private var preferredRoute: EndpointRoute? = null
 
     fun resetConversation() {
         previousInteractionId = null
@@ -72,7 +70,7 @@ class RikoAiClient {
             }
 
             if (attempt.isSuccess) {
-                preferredRoute = route
+                cachedPreferredRoute = route
                 val reply = attempt.getOrThrow()
                 appendHistory("user", cleanInput)
                 appendHistory("model", reply)
@@ -91,7 +89,7 @@ class RikoAiClient {
             EndpointRoute.VERTEX_EXPRESS,
             EndpointRoute.GEMINI_INTERACTIONS_V1BETA
         )
-        val cached = preferredRoute ?: return all
+        val cached = cachedPreferredRoute ?: return all
         return listOf(cached) + all.filter { it != cached }
     }
 
@@ -107,6 +105,7 @@ class RikoAiClient {
         userMessage: String,
         apiKey: String
     ): Result<String> {
+        // Prefer ultra-low-latency flash-lite / hydrogen with minimal thinking for instant voice chat
         val modelsToTry = listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite")
         var lastErr: Throwable? = null
 
@@ -120,7 +119,6 @@ class RikoAiClient {
             )
             if (attempt.isSuccess) return attempt
 
-            // If stored previous_interaction_id expired, retry once fresh without prevId
             if (previousInteractionId != null) {
                 previousInteractionId = null
                 val retryFresh = executeSingleInteractionCall(
@@ -158,6 +156,7 @@ class RikoAiClient {
                 "generation_config",
                 JSONObject().apply {
                     put("thinking_level", "minimal")
+                    put("max_output_tokens", 360)
                 }
             )
         }
@@ -258,8 +257,8 @@ class RikoAiClient {
     ): String {
         val connection = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 35_000
+            connectTimeout = 7_500
+            readTimeout = 22_000
             doInput = true
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -296,11 +295,15 @@ class RikoAiClient {
     }
 
     companion object {
+        @Volatile
+        private var cachedPreferredRoute: EndpointRoute? = null
+
         private const val RIKO_SYSTEM_INSTRUCTION =
-            "You are Riko AI, a friendly, sharp, and natural personal voice assistant on Android. " +
-                "Speak like a real human assistant: be warm, concise, and helpful (1 to 3 sentences " +
-                "for quick voice questions, or clear steps when asked for detail). Avoid raw markdown " +
-                "asterisks, hashtags, or code fences so your reply sounds completely natural aloud."
+            "You are Riko, a warm, empathetic, and natural human-like personal voice assistant on Android. " +
+                "Talk casually and naturally like a real person having a live voice conversation: use natural " +
+                "contractions, keep spoken answers concise and engaging (1 to 3 short sentences unless asked " +
+                "for a detailed explanation), and never output markdown symbols like asterisks, hashtags, or " +
+                "code blocks so your voice sounds genuinely human."
 
         internal fun parseInteractionOutputText(root: JSONObject): String {
             val direct = root.optString("output_text", "").trim()
@@ -344,10 +347,6 @@ class RikoAiClient {
             return builder.toString().trim()
         }
 
-        /**
-         * Cleans markdown formatting symbols so Android TextToSpeech reads Riko's
-         * reply smoothly like a real human voice assistant.
-         */
         fun cleanForSpeech(rawText: String): String {
             return rawText
                 .replace(Regex("```[\\s\\S]*?```"), " ")

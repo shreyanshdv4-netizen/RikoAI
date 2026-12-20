@@ -1,5 +1,7 @@
 package com.riko.ai
 
+import com.riko.ai.control.RikoCommandParser
+import com.riko.ai.control.RikoControlIntent
 import com.riko.ai.model.RikoAssistantState
 import com.riko.ai.network.RikoAiClient
 import com.riko.ai.network.RikoKeyStore
@@ -7,9 +9,11 @@ import com.riko.ai.ui.components.RikoOrbGeometry
 import com.riko.ai.viewmodel.RikoScreen
 import com.riko.ai.viewmodel.RikoUiState
 import com.riko.ai.viewmodel.RikoViewModel
+import com.riko.ai.voice.RikoTurnDetector
 import com.riko.ai.voice.RikoWakeWordMatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -50,14 +54,14 @@ class RikoLogoAndStateTest {
     @Test
     fun wakeWordMatcher_detectsRikoAndExtractsTrailingCommand() {
         assertTrue(RikoWakeWordMatcher.containsWakeWord("Riko"))
-        assertTrue(RikoWakeWordMatcher.containsWakeWord("Hey Riko what is the weather"))
-        assertTrue(RikoWakeWordMatcher.containsWakeWord("ok rico, set a timer"))
+        assertTrue(RikoWakeWordMatcher.containsWakeWord("Hey Riko open YouTube"))
+        assertTrue(RikoWakeWordMatcher.containsWakeWord("ok rico, install telegram"))
         assertTrue(RikoWakeWordMatcher.containsWakeWord("Hi Reko!"))
         assertFalse(RikoWakeWordMatcher.containsWakeWord("hello assistant how are you"))
 
         assertEquals(
-            "what is quantum entanglement",
-            RikoWakeWordMatcher.extractCommandAfterWakeWord("Hey Riko, what is quantum entanglement")
+            "open YouTube",
+            RikoWakeWordMatcher.extractCommandAfterWakeWord("Riko open YouTube")
         )
         assertEquals(
             "",
@@ -66,11 +70,61 @@ class RikoLogoAndStateTest {
     }
 
     @Test
-    fun wakeWordTrigger_popsBottomCenterBallInListeningState() {
+    fun commandParser_parsesOpenYoutubeInstallAppAndSearchWhatIsStar() {
+        assertEquals(
+            RikoControlIntent.OpenApp("YouTube"),
+            RikoCommandParser.parse("open YouTube")
+        )
+        assertEquals(
+            RikoControlIntent.InstallApp(""),
+            RikoCommandParser.parse("install an app")
+        )
+        assertEquals(
+            RikoControlIntent.InstallApp("Telegram"),
+            RikoCommandParser.parse("install Telegram")
+        )
+        assertEquals(
+            RikoControlIntent.WebSearch(query = "what is star", alsoAnswerWithAi = true),
+            RikoCommandParser.parse("search what is star")
+        )
+        assertEquals(
+            RikoControlIntent.SearchYouTube("lo-fi music"),
+            RikoCommandParser.parse("search lo-fi music on YouTube")
+        )
+        assertEquals(
+            RikoControlIntent.ToggleFlashlight(enable = true),
+            RikoCommandParser.parse("turn on flashlight")
+        )
+        assertEquals(
+            RikoControlIntent.StopConversation,
+            RikoCommandParser.parse("stop listening")
+        )
+        // Normal conversational questions go to Gemini AI
+        assertNull(RikoCommandParser.parse("how does photosynthesis work"))
+    }
+
+    @Test
+    fun humanTurnDetector_waitsForIncompleteQuestionsButSubmitsCompleteOnes() {
+        assertTrue(RikoTurnDetector.seemsIncompleteQuestion("can you tell me"))
+        assertTrue(RikoTurnDetector.seemsIncompleteQuestion("what is the"))
+        assertTrue(RikoTurnDetector.seemsIncompleteQuestion("how does photosynthesis work and"))
+
+        assertFalse(RikoTurnDetector.seemsIncompleteQuestion("what is the brightest star in the sky"))
+        assertFalse(RikoTurnDetector.seemsIncompleteQuestion("open youtube"))
+        assertFalse(RikoTurnDetector.seemsIncompleteQuestion("search what is star"))
+        assertEquals(
+            "can you tell me what a neutron star is",
+            RikoTurnDetector.combineBufferedParts("can you tell me", "what a neutron star is")
+        )
+    }
+
+    @Test
+    fun wakeWordTrigger_popsBottomCenterBallWithConversationMode() {
         val vm = RikoViewModel()
         assertFalse(vm.uiState.value.wakePopBallVisible)
         vm.onWakeWordDetected()
         assertTrue(vm.uiState.value.wakePopBallVisible)
+        assertTrue(vm.uiState.value.conversationActive)
         assertEquals(RikoAssistantState.LISTENING, vm.uiState.value.assistantState)
     }
 
@@ -92,7 +146,8 @@ class RikoLogoAndStateTest {
 
         val defaultUi = RikoUiState()
         assertEquals(RikoScreen.WELCOME, defaultUi.currentScreen)
-        assertTrue(defaultUi.floatingBallEnabled)
+        assertTrue(defaultUi.conversationModeEnabled)
+        assertTrue(defaultUi.backgroundServiceEnabled)
         assertTrue(defaultUi.wakeWordEnabled)
     }
 }

@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
@@ -11,7 +12,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,40 +23,44 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
-import com.riko.ai.model.RikoAssistantState
 import com.riko.ai.network.RikoKeyStore
 import com.riko.ai.overlay.FloatingAssistantService
+import com.riko.ai.service.RikoAssistantCoordinator
 import com.riko.ai.ui.components.FloatingAssistantBallOverlay
 import com.riko.ai.ui.components.WakePopBottomBall
 import com.riko.ai.ui.screens.DashboardScreen
 import com.riko.ai.ui.screens.WelcomeScreen
 import com.riko.ai.ui.theme.RikoAITheme
 import com.riko.ai.viewmodel.RikoScreen
-import com.riko.ai.viewmodel.RikoViewModel
-import com.riko.ai.voice.RikoVoiceEngine
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: RikoViewModel by viewModels()
-    private var voiceEngine: RikoVoiceEngine? = null
     private var startListeningAfterPermission = false
 
-    private val micPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        viewModel.setMicPermissionGranted(isGranted)
-        if (isGranted) {
+    private val permissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+
+        RikoAssistantCoordinator.setMicPermissionGranted(micGranted)
+
+        if (micGranted) {
+            if (RikoAssistantCoordinator.uiState.value.backgroundServiceEnabled) {
+                RikoAssistantCoordinator.startBackgroundServiceSafely(this)
+            }
             if (startListeningAfterPermission) {
                 startListeningAfterPermission = false
-                voiceEngine?.startActiveVoiceCapture(fromWakeWord = false)
-            } else {
-                voiceEngine?.setWakeWordStandbyEnabled(viewModel.uiState.value.wakeWordEnabled)
+                RikoAssistantCoordinator.startInteractiveVoiceTurn(fromWakeWord = false)
             }
         } else {
             startListeningAfterPermission = false
             Toast.makeText(
                 this,
-                "Grant microphone permission to talk to Riko AI and use the \"Riko\" wake word.",
+                "Grant Microphone permission so Riko AI can talk & listen hands-free.",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -66,56 +70,26 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val initialMicGranted = ContextCompat.checkSelfPermission(
+        RikoAssistantCoordinator.initialize(this)
+        val hasMic = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        viewModel.setMicPermissionGranted(initialMicGranted)
 
-        voiceEngine = RikoVoiceEngine(
-            context = this,
-            onWakeWordTriggered = {
-                viewModel.onWakeWordDetected()
-                syncSystemOverlayIfPermitted(
-                    state = RikoAssistantState.LISTENING,
-                    popBottomCenter = true
-                )
-            },
-            onActiveListeningChanged = { active ->
-                viewModel.onActiveVoiceListeningChanged(active)
-                syncSystemOverlayIfPermitted(
-                    state = if (active) RikoAssistantState.LISTENING else RikoAssistantState.IDLE,
-                    popBottomCenter = false
-                )
-            },
-            onPartialTranscript = viewModel::onLivePartialTranscript,
-            onAmplitudeChanged = viewModel::onVoiceAmplitude,
-            onCommandFinalized = { spokenCommand, viaWakeWord ->
-                submitQueryToGemini(prompt = spokenCommand, viaWakeWord = viaWakeWord)
-            },
-            onSpeakingChanged = { speaking ->
-                viewModel.onTtsSpeakingStateChanged(speaking)
-                syncSystemOverlayIfPermitted(
-                    state = if (speaking) RikoAssistantState.SPEAKING else RikoAssistantState.IDLE,
-                    popBottomCenter = false
-                )
-            },
-            onVoiceError = { message ->
-                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-            }
-        )
-
-        if (!initialMicGranted) {
-            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        } else {
-            voiceEngine?.setWakeWordStandbyEnabled(true)
+        if (!hasMic) {
+            requestRuntimePermissions()
+        } else if (RikoAssistantCoordinator.uiState.value.backgroundServiceEnabled) {
+            RikoAssistantCoordinator.startBackgroundServiceSafely(this)
         }
 
         handleIncomingVoiceTrigger(intent)
 
         setContent {
             RikoAITheme {
-                val uiState by viewModel.uiState.collectAsState()
+                val uiState by RikoAssistantCoordinator.uiState.collectAsState()
+                // Observe voiceAmplitude without `by` so reading ampState.value ONLY happens inside Canvas DrawScope!
+                val ampState = RikoAssistantCoordinator.voiceAmplitude.collectAsState()
+
                 var keyRefreshTick by remember { mutableIntStateOf(0) }
                 val activeKey = remember(keyRefreshTick) {
                     RikoKeyStore.getActiveApiKey(this@MainActivity)
@@ -139,53 +113,80 @@ class MainActivity : ComponentActivity() {
                         when (screen) {
                             RikoScreen.WELCOME -> WelcomeScreen(
                                 assistantState = uiState.assistantState,
-                                onSelectPreviewState = viewModel::setAssistantStateManual,
+                                onSelectPreviewState = RikoAssistantCoordinator::setAssistantStateManual,
                                 onContinueToDashboard = {
-                                    viewModel.navigateToDashboard()
-                                    if (!viewModel.uiState.value.micPermissionGranted) {
-                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    RikoAssistantCoordinator.navigateToDashboard()
+                                    if (!RikoAssistantCoordinator.uiState.value.micPermissionGranted) {
+                                        requestRuntimePermissions()
                                     }
                                 }
                             )
 
                             RikoScreen.DASHBOARD -> DashboardScreen(
                                 uiState = uiState,
+                                amplitudeProvider = { ampState.value },
                                 maskedApiKeyLabel = maskedKey,
                                 hasCustomKeyOverride = hasOverride,
                                 onSaveCustomApiKey = { newKey ->
                                     RikoKeyStore.setOverrideApiKey(this@MainActivity, newKey)
                                     keyRefreshTick++
                                 },
-                                onOpenApiKeyDialog = viewModel::setShowApiKeyDialog,
-                                onResetConversation = {
-                                    voiceEngine?.stopSpeaking()
-                                    viewModel.resetConversationHistory()
+                                onOpenApiKeyDialog = RikoAssistantCoordinator::setShowApiKeyDialog,
+                                onResetConversation = RikoAssistantCoordinator::resetConversationHistory,
+                                onSelectState = RikoAssistantCoordinator::setAssistantStateManual,
+                                onOrbTapped = ::handleOrbOrMicAction,
+                                onSendPrompt = { typed ->
+                                    RikoAssistantCoordinator.processFinalizedUserCommand(
+                                        rawPrompt = typed,
+                                        viaWakeWord = false
+                                    )
                                 },
-                                onSelectState = viewModel::setAssistantStateManual,
-                                onOrbTapped = ::handleInteractiveOrbTap,
-                                onSendPrompt = { typedPrompt ->
-                                    submitQueryToGemini(prompt = typedPrompt, viaWakeWord = false)
-                                },
-                                onToggleWakeWord = { enabled ->
-                                    viewModel.setWakeWordEnabled(enabled)
+                                onToggleConversationMode = { enabled ->
                                     if (enabled && !uiState.micPermissionGranted) {
-                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        startListeningAfterPermission = true
+                                        requestRuntimePermissions()
+                                    }
+                                    RikoAssistantCoordinator.setConversationModeEnabled(enabled)
+                                },
+                                onStartOrStopConversation = {
+                                    if (uiState.conversationActive) {
+                                        RikoAssistantCoordinator.dismissWakePopBall()
                                     } else {
-                                        voiceEngine?.setWakeWordStandbyEnabled(enabled)
+                                        RikoAssistantCoordinator.setConversationModeEnabled(true)
+                                        if (uiState.micPermissionGranted) {
+                                            RikoAssistantCoordinator.startInteractiveVoiceTurn(
+                                                fromWakeWord = false
+                                            )
+                                        } else {
+                                            startListeningAfterPermission = true
+                                            requestRuntimePermissions()
+                                        }
                                     }
                                 },
-                                onTestWakeWordPopUp = ::triggerWakeWordBottomCenterPop,
-                                onRequestMicPermission = {
-                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                onToggleBackgroundService = { enabled ->
+                                    if (enabled && !uiState.micPermissionGranted) {
+                                        requestRuntimePermissions()
+                                    }
+                                    RikoAssistantCoordinator.setBackgroundControlEnabled(
+                                        this@MainActivity,
+                                        enabled
+                                    )
                                 },
-                                onToggleFloatingBall = viewModel::toggleFloatingBall,
+                                onToggleWakeWord = { enabled ->
+                                    if (enabled && !uiState.micPermissionGranted) {
+                                        requestRuntimePermissions()
+                                    }
+                                    RikoAssistantCoordinator.setWakeWordEnabled(enabled)
+                                },
+                                onTestWakeWordPopUp = ::triggerWakePopAction,
+                                onRequestMicPermission = ::requestRuntimePermissions,
+                                onToggleFloatingBall = RikoAssistantCoordinator::toggleFloatingBall,
                                 onLaunchSystemOverlay = ::launchOrRequestSystemOverlay,
-                                onOpenWelcome = viewModel::navigateToWelcome
+                                onOpenWelcome = RikoAssistantCoordinator::navigateToWelcome
                             )
                         }
                     }
 
-                    // Edge-docked draggable Floating Assistant Ball (hides cleanly when bottom-center wake ball pops up)
                     if (uiState.floatingBallEnabled &&
                         !uiState.wakePopBallVisible &&
                         uiState.currentScreen == RikoScreen.DASHBOARD
@@ -193,24 +194,20 @@ class MainActivity : ComponentActivity() {
                         FloatingAssistantBallOverlay(
                             state = uiState.assistantState,
                             expanded = uiState.floatingBallExpanded,
-                            onToggleExpanded = viewModel::setFloatingBallExpanded,
-                            onSelectState = viewModel::setAssistantStateManual,
-                            onQuickVoiceTrigger = ::handleInteractiveOrbTap
+                            onToggleExpanded = RikoAssistantCoordinator::setFloatingBallExpanded,
+                            onSelectState = RikoAssistantCoordinator::setAssistantStateManual,
+                            onQuickVoiceTrigger = ::handleOrbOrMicAction
                         )
                     }
 
-                    // Bottom-Center Pop-Up Riko Assistant Ball triggered whenever you say "Riko"!
                     WakePopBottomBall(
                         visible = uiState.wakePopBallVisible,
                         state = uiState.assistantState,
-                        amplitude = uiState.audioAmplitude,
+                        conversationActive = uiState.conversationActive,
+                        amplitudeProvider = { ampState.value },
                         liveCaption = uiState.wakeBallCaption,
-                        onOrbTap = ::handleInteractiveOrbTap,
-                        onDismiss = {
-                            voiceEngine?.stopSpeaking()
-                            voiceEngine?.stopActiveListeningAndResumeStandby()
-                            viewModel.dismissWakePopBall()
-                        }
+                        onOrbTap = ::handleOrbOrMicAction,
+                        onDismiss = RikoAssistantCoordinator::dismissWakePopBall
                     )
                 }
             }
@@ -224,81 +221,39 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingVoiceTrigger(intent: Intent?) {
         if (intent?.getBooleanExtra(EXTRA_TRIGGER_VOICE_ON_OPEN, false) == true) {
-            viewModel.navigateToDashboard()
-            triggerWakeWordBottomCenterPop()
+            RikoAssistantCoordinator.navigateToDashboard()
+            triggerWakePopAction()
         }
     }
 
-    private fun triggerWakeWordBottomCenterPop() {
-        viewModel.onWakeWordDetected()
-        syncSystemOverlayIfPermitted(
-            state = RikoAssistantState.LISTENING,
-            popBottomCenter = true
-        )
-        if (voiceEngine?.hasMicPermission() == true) {
-            voiceEngine?.startActiveVoiceCapture(fromWakeWord = true)
+    private fun triggerWakePopAction() {
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            RikoAssistantCoordinator.startInteractiveVoiceTurn(fromWakeWord = true)
         } else {
+            RikoAssistantCoordinator.onWakeWordDetected()
             startListeningAfterPermission = true
-            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            requestRuntimePermissions()
         }
     }
 
-    private fun handleInteractiveOrbTap() {
-        when (viewModel.uiState.value.assistantState) {
-            RikoAssistantState.SPEAKING -> {
-                voiceEngine?.stopSpeaking()
-                startVoiceOrRequestMic()
-            }
-            RikoAssistantState.LISTENING -> {
-                voiceEngine?.stopActiveListeningAndResumeStandby()
-            }
-            else -> {
-                startVoiceOrRequestMic()
-            }
-        }
-    }
-
-    private fun startVoiceOrRequestMic() {
-        if (voiceEngine?.hasMicPermission() == true) {
-            voiceEngine?.startActiveVoiceCapture(fromWakeWord = false)
-        } else {
+    private fun handleOrbOrMicAction() {
+        val handled = RikoAssistantCoordinator.handleOrbOrMicTap()
+        if (!handled) {
             startListeningAfterPermission = true
-            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            requestRuntimePermissions()
         }
     }
 
-    private fun submitQueryToGemini(prompt: String, viaWakeWord: Boolean) {
-        val apiKey = RikoKeyStore.getActiveApiKey(this)
-        viewModel.submitUserPrompt(
-            prompt = prompt,
-            apiKey = apiKey,
-            viaWakeWord = viaWakeWord,
-            onThinkingChanged = { thinking ->
-                voiceEngine?.setThinkingState(thinking)
-                if (thinking) {
-                    syncSystemOverlayIfPermitted(
-                        state = RikoAssistantState.THINKING,
-                        popBottomCenter = false
-                    )
-                }
-            },
-            onSpeakReply = { replyText ->
-                voiceEngine?.speakReply(replyText) ?: false
-            }
-        )
-    }
-
-    private fun syncSystemOverlayIfPermitted(
-        state: RikoAssistantState,
-        popBottomCenter: Boolean
-    ) {
-        if (Settings.canDrawOverlays(this) && popBottomCenter) {
-            val serviceIntent = Intent(this, FloatingAssistantService::class.java).apply {
-                putExtra(FloatingAssistantService.EXTRA_ASSISTANT_STATE, state.name)
-                putExtra(FloatingAssistantService.EXTRA_POP_BOTTOM_CENTER, true)
-            }
-            runCatching { startService(serviceIntent) }
+    private fun requestRuntimePermissions() {
+        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
+        permissionsLauncher.launch(perms.toTypedArray())
     }
 
     private fun launchOrRequestSystemOverlay() {
@@ -306,13 +261,14 @@ class MainActivity : ComponentActivity() {
             val serviceIntent = Intent(this, FloatingAssistantService::class.java).apply {
                 putExtra(
                     FloatingAssistantService.EXTRA_ASSISTANT_STATE,
-                    viewModel.uiState.value.assistantState.name
+                    RikoAssistantCoordinator.uiState.value.assistantState.name
                 )
+                putExtra(FloatingAssistantService.EXTRA_POP_BOTTOM_CENTER, true)
             }
             startService(serviceIntent)
             Toast.makeText(
                 this,
-                "Riko AI Floating Orb pinned over apps",
+                "Riko AI Bottom-Center Overlay active across apps!",
                 Toast.LENGTH_SHORT
             ).show()
         } else {
@@ -323,7 +279,7 @@ class MainActivity : ComponentActivity() {
             startActivity(permissionIntent)
             Toast.makeText(
                 this,
-                "Grant overlay permission to pin Riko Orb across apps",
+                "Allow 'Display over other apps' so Riko Ball pops up over YouTube & Home screen",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -331,23 +287,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val granted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        viewModel.setMicPermissionGranted(granted)
-        voiceEngine?.onAppResumed()
+        RikoAssistantCoordinator.onActivityResumed(this)
     }
 
     override fun onPause() {
-        voiceEngine?.onAppPaused()
+        RikoAssistantCoordinator.onActivityPaused()
         super.onPause()
-    }
-
-    override fun onDestroy() {
-        voiceEngine?.destroy()
-        voiceEngine = null
-        super.onDestroy()
     }
 
     companion object {

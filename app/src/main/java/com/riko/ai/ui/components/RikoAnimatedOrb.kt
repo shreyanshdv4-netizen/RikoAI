@@ -1,7 +1,6 @@
 package com.riko.ai.ui.components
 
 import androidx.annotation.DrawableRes
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -17,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,53 +64,69 @@ object RikoOrbGeometry {
         orbRadiusPx * MIN_RING_CLEARANCE_FACTOR
 }
 
+// Pre-allocated gradient color stops to avoid per-frame heap allocations & GC stutter
+private val IDLE_AURA_RADIAL_COLORS = listOf(
+    Color.Transparent,
+    RikoCyan.copy(alpha = 0.20f),
+    RikoViolet.copy(alpha = 0.12f),
+    Color.Transparent
+)
+
+private val IDLE_SWEEP_COLORS = listOf(
+    RikoCyan.copy(alpha = 0.55f),
+    RikoViolet.copy(alpha = 0.35f),
+    RikoMagenta.copy(alpha = 0.50f),
+    RikoCyan.copy(alpha = 0.55f)
+)
+
+private val THINKING_COMET_1_COLORS = listOf(
+    Color.Transparent,
+    RikoCyan.copy(alpha = 0.92f),
+    RikoViolet.copy(alpha = 0.95f),
+    Color.Transparent
+)
+
+private val THINKING_COMET_2_COLORS = listOf(
+    Color.Transparent,
+    RikoMagenta.copy(alpha = 0.88f),
+    RikoCyan.copy(alpha = 0.90f),
+    Color.Transparent
+)
+
+private val SPEAKING_RIM_SWEEP_COLORS = listOf(
+    RikoCyan,
+    RikoViolet,
+    RikoMagenta,
+    RikoCyan
+)
+
 /**
- * Renders the untouched official Riko AI logo (`R.drawable.riko_logo`) at the center
- * and draws state-driven animations strictly around its outer perimeter:
- * - [RikoAssistantState.IDLE]: Gentle ambient holographic aura around the glass rim.
- * - [RikoAssistantState.LISTENING]: Expanding concentric sonar ripples + reactive audio halo.
- * - [RikoAssistantState.THINKING]: Counter-rotating holographic orbital arcs + orbiting neural nodes.
- * - [RikoAssistantState.SPEAKING]: 360-degree radial harmonic equalizer bars + dual acoustic rings.
+ * Zero-recomposition GPU-drawn Riko AI Holographic Orb.
+ *
+ * Reads animation clock and live audio amplitude strictly inside [Canvas] DrawScope
+ * so Jetpack Compose never recomposes the surrounding UI tree during 60/120fps animations.
  */
 @Composable
 fun RikoAnimatedOrb(
     state: RikoAssistantState,
     orbSize: Dp = 148.dp,
     amplitude: Float = 0.65f,
+    amplitudeProvider: (() -> Float)? = null,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null
 ) {
     val totalCanvasSize = orbSize * RikoOrbGeometry.HALO_MULTIPLIER
-    val infiniteTransition = rememberInfiniteTransition(label = "riko_orb_outer_halo")
+    val infiniteTransition = rememberInfiniteTransition(label = "riko_orb_clock")
 
-    val primaryPhase by infiniteTransition.animateFloat(
+    // Single master clock read ONLY inside Canvas DrawScope -> zero recompositions!
+    val clockState = infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "primary_phase"
-    )
-
-    val rotationDeg by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 3200, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "orbital_rotation"
-    )
-
-    val pulse by infiniteTransition.animateFloat(
-        initialValue = 0.85f,
-        targetValue = 1.15f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1100, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "aura_pulse"
+        label = "master_clock"
     )
 
     val clickModifier = if (onClick != null) {
@@ -131,9 +145,14 @@ fun RikoAnimatedOrb(
             .then(clickModifier),
         contentAlignment = Alignment.Center
     ) {
-        // Outer animation layer drawn strictly around the circular orb radius
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val orbRadiusPx = (orbSize.toPx()) * 0.5f
+            val clock = clockState.value
+            val primaryPhase = (clock * 1.45f) % 1f
+            val rotationDeg = clock * 360f
+            val pulse = 1.0f + 0.14f * sin(clock * 2f * PI.toFloat() * 2f)
+            val liveAmp = amplitudeProvider?.invoke() ?: amplitude
+            val orbRadiusPx = orbSize.toPx() * 0.5f
+
             when (state) {
                 RikoAssistantState.IDLE -> drawIdleOuterAura(
                     orbRadius = orbRadiusPx,
@@ -143,7 +162,7 @@ fun RikoAnimatedOrb(
                 RikoAssistantState.LISTENING -> drawListeningRipples(
                     orbRadius = orbRadiusPx,
                     phase = primaryPhase,
-                    amplitude = amplitude.coerceIn(0.15f, 1f)
+                    amplitude = liveAmp.coerceIn(0.18f, 1f)
                 )
                 RikoAssistantState.THINKING -> drawThinkingOrbits(
                     orbRadius = orbRadiusPx,
@@ -153,7 +172,7 @@ fun RikoAnimatedOrb(
                 RikoAssistantState.SPEAKING -> drawSpeakingEqualizer(
                     orbRadius = orbRadiusPx,
                     phase = primaryPhase,
-                    amplitude = amplitude.coerceIn(0.25f, 1f)
+                    amplitude = liveAmp.coerceIn(0.30f, 1f)
                 )
             }
         }
@@ -176,34 +195,21 @@ private fun DrawScope.drawIdleOuterAura(
     pulse: Float
 ) {
     val minR = RikoOrbGeometry.minimumEffectRadiusPx(orbRadius)
-    val glowRadius = minR * (1.03f + (pulse - 0.85f) * 0.18f)
+    val glowRadius = minR * (1.03f + (pulse - 0.86f) * 0.16f)
 
     drawCircle(
         brush = Brush.radialGradient(
-            colors = listOf(
-                Color.Transparent,
-                RikoCyan.copy(alpha = 0.20f),
-                RikoViolet.copy(alpha = 0.12f),
-                Color.Transparent
-            ),
+            colors = IDLE_AURA_RADIAL_COLORS,
             center = center,
-            radius = orbRadius * 1.38f
+            radius = orbRadius * 1.36f
         ),
-        radius = orbRadius * 1.38f,
+        radius = orbRadius * 1.36f,
         center = center
     )
 
     rotate(degrees = rotationDeg * 0.35f, pivot = center) {
         drawCircle(
-            brush = Brush.sweepGradient(
-                listOf(
-                    RikoCyan.copy(alpha = 0.55f),
-                    RikoViolet.copy(alpha = 0.35f),
-                    RikoMagenta.copy(alpha = 0.50f),
-                    RikoCyan.copy(alpha = 0.55f)
-                ),
-                center = center
-            ),
+            brush = Brush.sweepGradient(IDLE_SWEEP_COLORS, center = center),
             radius = glowRadius,
             center = center,
             style = Stroke(width = (orbRadius * 0.03f).coerceAtLeast(1.5f))
@@ -219,15 +225,13 @@ private fun DrawScope.drawListeningRipples(
     val baseRadius = RikoOrbGeometry.minimumEffectRadiusPx(orbRadius)
     val maxExpansion = orbRadius * (0.42f + amplitude * 0.10f)
 
-    // Base live microphone capture ring around the glass rim
     drawCircle(
-        color = RikoCyan.copy(alpha = 0.72f),
-        radius = baseRadius + orbRadius * 0.02f * amplitude,
+        color = RikoCyan.copy(alpha = 0.74f),
+        radius = baseRadius + orbRadius * 0.025f * amplitude,
         center = center,
         style = Stroke(width = (orbRadius * 0.042f).coerceAtLeast(2f))
     )
 
-    // Three staggered concentric sonar waves expanding outward around riko_logo.jpg
     for (waveIndex in 0 until 3) {
         val waveProgress = (phase + waveIndex / 3f) % 1f
         val rippleRadius = baseRadius + maxExpansion * waveProgress
@@ -259,21 +263,12 @@ private fun DrawScope.drawThinkingOrbits(
     val strokeInner = (orbRadius * 0.048f).coerceAtLeast(2f)
     val strokeOuter = (orbRadius * 0.036f).coerceAtLeast(1.5f)
 
-    // Inner clockwise holographic comet arcs around riko_logo.jpg
     rotate(degrees = rotationDeg, pivot = center) {
         val topLeft = Offset(center.x - innerOrbitR, center.y - innerOrbitR)
         val arcSize = Size(innerOrbitR * 2f, innerOrbitR * 2f)
 
         drawArc(
-            brush = Brush.sweepGradient(
-                listOf(
-                    Color.Transparent,
-                    RikoCyan.copy(alpha = 0.92f),
-                    RikoViolet.copy(alpha = 0.95f),
-                    Color.Transparent
-                ),
-                center = center
-            ),
+            brush = Brush.sweepGradient(THINKING_COMET_1_COLORS, center = center),
             startAngle = 10f,
             sweepAngle = 125f,
             useCenter = false,
@@ -283,15 +278,7 @@ private fun DrawScope.drawThinkingOrbits(
         )
 
         drawArc(
-            brush = Brush.sweepGradient(
-                listOf(
-                    Color.Transparent,
-                    RikoMagenta.copy(alpha = 0.88f),
-                    RikoCyan.copy(alpha = 0.90f),
-                    Color.Transparent
-                ),
-                center = center
-            ),
+            brush = Brush.sweepGradient(THINKING_COMET_2_COLORS, center = center),
             startAngle = 190f,
             sweepAngle = 125f,
             useCenter = false,
@@ -301,7 +288,6 @@ private fun DrawScope.drawThinkingOrbits(
         )
     }
 
-    // Outer counter-rotating neural orbit + orbiting light particles
     rotate(degrees = -rotationDeg * 1.35f, pivot = center) {
         val topLeft = Offset(center.x - outerOrbitR, center.y - outerOrbitR)
         val arcSize = Size(outerOrbitR * 2f, outerOrbitR * 2f)
@@ -323,7 +309,6 @@ private fun DrawScope.drawThinkingOrbits(
         }
     }
 
-    // Six orbiting neural nodes around the perimeter
     val nodeCount = 6
     for (i in 0 until nodeCount) {
         val angleRad = ((rotationDeg * 1.4f + i * (360f / nodeCount)) * PI / 180.0)
@@ -338,7 +323,7 @@ private fun DrawScope.drawThinkingOrbits(
         val dotRadius = (orbRadius * 0.042f * pulse).coerceAtLeast(2.2f)
         drawCircle(
             color = nodeColor.copy(alpha = 0.32f),
-            radius = dotRadius * 2.1f,
+            radius = dotRadius * 2.0f,
             center = Offset(nx, ny)
         )
         drawCircle(
@@ -356,21 +341,16 @@ private fun DrawScope.drawSpeakingEqualizer(
 ) {
     val startR = RikoOrbGeometry.minimumEffectRadiusPx(orbRadius) * 1.03f
     val maxBarLength = orbRadius * (0.34f * amplitude + 0.08f)
-    val barCount = 36
+    val barCount = 32
     val phaseRad = phase * 2f * PI.toFloat()
 
-    // Inner glowing rim around riko_logo.jpg
     drawCircle(
-        brush = Brush.sweepGradient(
-            listOf(RikoCyan, RikoViolet, RikoMagenta, RikoCyan),
-            center = center
-        ),
+        brush = Brush.sweepGradient(SPEAKING_RIM_SWEEP_COLORS, center = center),
         radius = startR,
         center = center,
         style = Stroke(width = (orbRadius * 0.032f).coerceAtLeast(1.5f))
     )
 
-    // 36 radial harmonic equalizer bars extending outward from riko_logo.jpg
     for (i in 0 until barCount) {
         val angle = (i.toFloat() / barCount) * 2f * PI.toFloat()
         val harmonic1 = sin(angle * 4f + phaseRad * 2f)
@@ -378,10 +358,12 @@ private fun DrawScope.drawSpeakingEqualizer(
         val normalized = ((harmonic1 * 0.55f + harmonic2 * 0.45f) + 1f) * 0.5f
         val barLen = (orbRadius * 0.06f) + maxBarLength * normalized
 
-        val x1 = center.x + startR * cos(angle)
-        val y1 = center.y + startR * sin(angle)
-        val x2 = center.x + (startR + barLen) * cos(angle)
-        val y2 = center.y + (startR + barLen) * sin(angle)
+        val cosA = cos(angle)
+        val sinA = sin(angle)
+        val x1 = center.x + startR * cosA
+        val y1 = center.y + startR * sinA
+        val x2 = center.x + (startR + barLen) * cosA
+        val y2 = center.y + (startR + barLen) * sinA
 
         val barColor = when {
             normalized > 0.68f -> RikoMagenta

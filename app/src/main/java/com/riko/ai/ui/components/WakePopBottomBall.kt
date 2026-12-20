@@ -48,15 +48,13 @@ import com.riko.ai.ui.theme.RikoViolet
 /**
  * Bottom-center holographic Riko AI assistant ball that pops up with a spring
  * bounce whenever the user says the "Riko" wake word.
- *
- * Uses [RikoAnimatedOrb] so the untouched `riko_logo.jpg` orb sits at the core
- * while Listening, Thinking, and Speaking animations radiate strictly around it.
  */
 @Composable
 fun WakePopBottomBall(
     visible: Boolean,
     state: RikoAssistantState,
-    amplitude: Float,
+    conversationActive: Boolean,
+    amplitudeProvider: () -> Float,
     liveCaption: String,
     onOrbTap: () -> Unit,
     onDismiss: () -> Unit,
@@ -97,16 +95,26 @@ fun WakePopBottomBall(
                     RikoAssistantState.SPEAKING -> RikoMagenta
                 }
 
-                // Floating live status + speech caption pill right above the bottom-center ball
+                val headerTag = if (conversationActive) {
+                    "RIKO • ${state.label.uppercase()} • CONVERSATION ON"
+                } else {
+                    "RIKO • ${state.label.uppercase()}"
+                }
+
                 Surface(
                     color = RikoCardGlass.copy(alpha = 0.96f),
                     shape = RoundedCornerShape(20.dp),
                     border = BorderStroke(1.dp, accentColor.copy(alpha = 0.72f)),
                     shadowElevation = 14.dp,
-                    modifier = Modifier.widthIn(min = 180.dp, max = 330.dp)
+                    modifier = Modifier.widthIn(min = 190.dp, max = 335.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                        modifier = Modifier.padding(
+                            start = 14.dp,
+                            end = 6.dp,
+                            top = 8.dp,
+                            bottom = 8.dp
+                        ),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(
@@ -114,11 +122,11 @@ fun WakePopBottomBall(
                             horizontalAlignment = Alignment.Start
                         ) {
                             Text(
-                                text = "RIKO • ${state.label.uppercase()}",
+                                text = headerTag,
                                 color = accentColor,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.sp
+                                letterSpacing = 0.8.sp
                             )
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
@@ -154,11 +162,10 @@ fun WakePopBottomBall(
 
                 Spacer(modifier = Modifier.height(2.dp))
 
-                // Bottom-center Riko AI Holographic Glass Orb (riko_logo.jpg) with outer animations
                 RikoAnimatedOrb(
                     state = state,
                     orbSize = 86.dp,
-                    amplitude = amplitude,
+                    amplitudeProvider = amplitudeProvider,
                     onClick = onOrbTap
                 )
             }
